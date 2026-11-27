@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5-alpha
+
+- **New: force feedback steering wheels.** Under **Escape > Controls**
+  each pad can now be a **Wheel** (Windows; on macOS and Linux a wheel
+  works as a gamepad, without force feedback). The game is given a
+  neGcon: the wheel's axis steers with the neGcon's 256-step analog
+  twist and its pedals press the analog I and II shoulder buttons, and
+  the wheel is driven by the force the game computes for the JogCon's
+  dial motor, which it composes for every player car every race tick
+  whatever the controller: a resistance that grows with speed and
+  steering, eases in drifts and flips the moment the wheel unwinds; a
+  hold when you let go; a kick at the race start. That 30 Hz command
+  stream is read straight from the game's controller state and
+  smoothed: the direction follows instantly while the 16 strength
+  levels and the original's random buzz are filtered in the magnitude,
+  and the hold leads the release so the wheel settles without
+  drifting. A soft lock rises past the 270° steering arc when the
+  wheel rotates further.
+- Wheel settings, under **Escape > Controls** when a pad is set to
+  Wheel or JogCon: the force feedback device, its strength (100 % is
+  80 % of the device's maximum), smoothing, direction, the original's
+  road buzz or a smoother ride, hold strength, soft lock strength and
+  the wheel's rotation (270° to 1080°); the steering, throttle and
+  brake axes and every button are mapped by moving the axis or
+  pressing the button. The **JogCon** type drives the same forces with
+  the game's own dial calibration and vibration options live (set its
+  steering range to the widest step so the directional force covers
+  the whole dial) and its authentic digital throttle; the **Wheel**
+  type keeps analog pedals.
+- `RR4_FFB_LOG=file` (diagnostics builds) writes the decoded command
+  stream, and `RR4_PAD_TYPE=wheel` selects the new type in automated
+  runs. The gamepad rumble for the DualShock's and the JogCon's motors
+  is unchanged.
+
 ## 0.4.1-alpha
 
 - **Fixed: on a 60 Hz display with VSync on (Auto or On), the game ran at
