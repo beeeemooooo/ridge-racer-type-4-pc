@@ -55,7 +55,7 @@ static void TestDefaults(void) {
     CHECK(!d->depth_buffer);
     CHECK(d->pad_type[0] == RR4_PAD_DIGITAL && d->pad_type[1] == RR4_PAD_DIGITAL);
     CHECK(d->force_feedback == 1);
-    CHECK(d->wheel_ffb_strength == 25 && d->wheel_ffb_smoothing == 60 && d->wheel_rotation == 270);
+    CHECK(d->wheel_ffb_strength == 25 && d->wheel_ffb_smoothing == 30 && d->wheel_rotation == 270);
     CHECK(d->wheel_road_texture == 1 && !d->wheel_ffb_invert);
     CHECK(d->wheel_hold_strength == 50 && d->wheel_soft_lock == 60);
     CHECK(d->wheel_axis[0] == 0 && d->wheel_axis[1] == 1 && d->wheel_axis[2] == 2);
@@ -312,9 +312,9 @@ static void TestWheelPage(void) {
     /* smoothing and rotation wrap through their lists */
     SettingsModelSelect(&m, WHEEL_DEVICE + 2);
     SettingsModelRow(&m, m.row, &v);
-    CHECK(!strcmp(v.label, "FFB smoothing") && !strcmp(v.value, "60 ms"));
+    CHECK(!strcmp(v.label, "FFB smoothing") && !strcmp(v.value, "30 ms"));
     Do(&m, SETTINGS_RIGHT, 1);
-    CHECK(m.prefs.wheel_ffb_smoothing == 80);
+    CHECK(m.prefs.wheel_ffb_smoothing == 40);
     SettingsModelSelect(&m, WHEEL_DEVICE + 7);
     Do(&m, SETTINGS_RIGHT, 1);
     CHECK(m.prefs.wheel_rotation == 360);
@@ -362,6 +362,14 @@ static void TestWheelPage(void) {
     CHECK(m.prefs.wheel_buttons[BTN_CROSS] == 40 && !m.capturing);
     Do(&m, SETTINGS_CLEAR, 1);
     CHECK(m.prefs.wheel_buttons[BTN_CROSS] == d->wheel_buttons[BTN_CROSS]);
+    /* the JogCon type shares the section: the dial row steers, the pedal
+     * rows honestly say they do nothing for it */
+    m.prefs.pad_type[0] = RR4_PAD_JOGCON;
+    CHECK(SettingsContentRows(&m) == WHEEL_PAGE_BINDINGS + RR4_PREFS_BUTTONS);
+    SettingsModelRow(&m, WHEEL_STEERING, &v);
+    CHECK(strstr(v.help, "JogCon's dial") != NULL);
+    SettingsModelRow(&m, WHEEL_STEERING + 1, &v);
+    CHECK(strstr(v.help, "Unused for the JogCon type") != NULL);
     /* the section disappears when no port is the Wheel type */
     m.prefs.pad_type[0] = RR4_PAD_NEGCON;
     CHECK(SettingsContentRows(&m) == CONTROLS_BINDINGS + RR4_PREFS_BUTTONS);

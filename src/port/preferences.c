@@ -106,9 +106,12 @@ void Rr4PrefsCaptureDefaults(void) {
     s_defaults.link_port = RR4_LINK_DEFAULT_PORT;
     /* The wheel: the game's strength 15 was tuned for the JogCon's small
      * geared motor, so a fraction of the effect's nominal maximum is the
-     * safe starting point for a wheel base (wheel_ffb.h). */
+     * safe starting point for a wheel base (wheel_ffb.h). The smoothing
+     * filters the force's magnitude only — the sign flips at once — so 30
+     * ms keeps the quantisation and jitter out without delaying a return
+     * to the centre. */
     s_defaults.wheel_ffb_strength = 25;
-    s_defaults.wheel_ffb_smoothing = 60;
+    s_defaults.wheel_ffb_smoothing = 30;
     s_defaults.wheel_road_texture = 1;
     s_defaults.wheel_hold_strength = 50;
     s_defaults.wheel_soft_lock = 60;

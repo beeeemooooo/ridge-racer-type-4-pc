@@ -1,7 +1,8 @@
-/* The racing wheel: RR4_PAD_WHEEL's input and force feedback (wheel_ffb.h).
+/* The racing wheel: the force feedback and device input of the port-side
+ * Wheel type and of the game's own JogCon type (wheel_ffb.h).
  *
  * The pipeline below is platform neutral and always runs for a port set to
- * the Wheel type: without a device it still decodes the game's stream, so
+ * one of those types: without a device it still decodes the game's stream, so
  * RR4_FFB_LOG (diagnostics.c) can inspect the effect vocabulary headlessly.
  * The DirectInput backend is Windows-only and loaded at run time; other
  * platforms keep the SDL gamepad input and no force. */
@@ -44,11 +45,21 @@ static struct {
     int buttons[RR4_PREFS_BUTTONS];
     double dt; /* one field */
     int paused;
-} s_cfg = {{RR4_PAD_DIGITAL, RR4_PAD_DIGITAL}, "", 25, 60, 0, 1, 50, 60, 270,
+} s_cfg = {{RR4_PAD_DIGITAL, RR4_PAD_DIGITAL}, "", 25, 30, 0, 1, 50, 60, 270,
            {0, 1, 2}, {0}, 1.0 / 59.82, 0};
 
-/* The port the device drives: the first one set to the Wheel type. A second
- * Wheel port keeps the SDL gamepad path. */
+/* The pad types that drive the wheel device: the port-side Wheel (a neGcon
+ * presentation with analog pedals) and the game's own JogCon type (the
+ * dial, digital throttle as on the real controller). Both read the same
+ * actuator44 tap — with a JogCon pad that byte is exactly what the game
+ * sends the dial motor over the serial line (PadPollPort hands
+ * &actuator44 to PadSetAct) — so one pipeline serves both. */
+static int wheel_pad(int type) {
+    return type == RR4_PAD_WHEEL || type == RR4_PAD_JOGCON;
+}
+
+/* The port the device drives: the first one set to a wheel pad type. A
+ * second such port keeps the SDL gamepad path. */
 static int s_device_port = -1;
 static int s_installed;
 static PsyzPadsInputCb s_prev_cb;
@@ -83,14 +94,29 @@ static void set_status(const char *brief, const char *text) {
 #define FFB_FORCE_CEILING 0.80f
 #define FFB_DAMPER_CEILING 0.35f
 
+/* The pipeline splits the force into its sign and its magnitude. The sign
+ * is the game's genuine command — a direction flip as the steering unwinds
+ * — and is applied at once; the magnitude, where the 16-level quantisation
+ * and the level-12 rand jitter live, goes through the low-pass. Filtering
+ * the signed value instead put the flip behind the filter too: the old
+ * direction's force persisted while the wheel crossed the centre (an
+ * overshoot), and the hold arrived late (a slow return). */
+enum {
+    WHEEL_CLASS_OFF = 0,   /* no force commanded: the stream rests */
+    WHEEL_CLASS_FORCE = 1, /* 0x1X / 0x2X: a directional push */
+    WHEEL_CLASS_HOLD = 2,  /* 0x3X: the dial parks */
+};
+
 typedef struct WheelPipe {
     unsigned char actuator; /* the tapped actuator44 */
     int rumble;             /* rumbleActive50 */
     int command;            /* RR4_WHEEL_CMD_* of the direction bits */
     int pulse;              /* 0, or the one-tick start / end gate */
     int level;              /* the strength nibble, 0..15 */
-    float force;            /* the smoothed signed force, -1..1 */
-    float damper;           /* the smoothed damper coefficient, 0..1 */
+    int force_class;        /* WHEEL_CLASS_* of the last field */
+    int sign;               /* the applied force sign, -1..1, unfiltered */
+    float magnitude;        /* the smoothed force magnitude, 0..1 */
+    float damper;           /* the damper coefficient, 0..1, leads up */
     float kick;             /* the race-start envelope, 1..0 */
     float end_hold;         /* the race-end damper re-arm envelope */
     long out;               /* the device magnitude last applied */
@@ -110,7 +136,13 @@ static struct {
  * JogCon's motor command in bits 4..5 and the actuator gates in bits 6..7,
  * so a pulse can ride on a held direction (0x8F is "drop revolutions" over
  * a hold at full strength at the race start). The strength nibble is
- * already scaled by the game's own vibration option (Options.wheel[i].rumble02). */
+ * already scaled by the game's own vibration option (Options.wheel[i].rumble02).
+ * With a JogCon pad the game also gates the direction by its dial range
+ * (position4C against PadRangeLimits, pad3.c): inside the calibrated arc
+ * the stream is directional, at and beyond it 0x3X — decoded as the hold it
+ * is either way. The Wheel (neGcon) path never writes position4C, so its
+ * stream is directional everywhere; the pipeline reads neither and both
+ * decode correctly. */
 static void decode(unsigned char a, int *command, int *pulse, int *level) {
     *level = a & 0x0F;
     switch (a & 0x30) {
@@ -126,24 +158,37 @@ static void decode(unsigned char a, int *command, int *pulse, int *level) {
         *pulse = RR4_WHEEL_CMD_START;
 }
 
-/* A one-pole low-pass with a slew limit: the game's stream steps at the
- * original race tick (30 Hz NTSC / 25 Hz PAL, RaceSlowTick), the wheel is
- * driven every field. Smoothing 0 keeps the raw steps. */
-static float approach(float current, float target, float tau_s, float dt) {
-    float next = current, d, max_d;
+/* The magnitude's one-pole low-pass with a generous slew cap: the game's
+ * stream steps at the original race tick (30 Hz NTSC / 25 Hz PAL,
+ * RaceSlowTick), the wheel is driven every field. Smoothing 0 keeps the raw
+ * steps; the cap lets the full range pass in about two fields, so the
+ * filter is never what delays a release or a new command (the sign is not
+ * in this path at all). */
+static float approach_magnitude(float current, float target, float tau_s, float dt) {
+    float next, d;
+
+    if (tau_s > 0.0001f) {
+        next = current + (target - current) * (1.0f - (float)exp(-dt / (double)tau_s));
+        d = next - current;
+        if (d > 0.5f)
+            d = 0.5f;
+        if (d < -0.5f)
+            d = -0.5f;
+        return current + d;
+    }
+    return target;
+}
+
+/* The damper leads: it settles a release in about a field (15 ms up), so
+ * the crossfade from the decaying constant force never dips the total
+ * resistance toward zero while the wheel still carries momentum; letting
+ * it go takes the smoothing's time constant. */
+static float approach_damper(float current, float target, float tau_down, float dt) {
+    float tau_s = target > current ? 0.015f : tau_down;
 
     if (tau_s > 0.0001f)
-        next = current + (target - current) * (1.0f - (float)exp(-dt / (double)tau_s));
-    else
-        next = target;
-    /* at most a quarter of the range in a field, whatever the filter asked */
-    max_d = 4.0f * (float)dt;
-    d = next - current;
-    if (d > max_d)
-        d = max_d;
-    if (d < -max_d)
-        d = -max_d;
-    return current + d;
+        return current + (target - current) * (1.0f - (float)exp(-dt / (double)tau_s));
+    return target;
 }
 
 static float clampf(float v, float low, float high) {
@@ -760,11 +805,11 @@ void Rr4WheelFfbApply(const Rr4Prefs *p) {
 
     s_device_port = -1;
     for (int port = 0; port < 2; port++)
-        if (p->pad_type[port] == RR4_PAD_WHEEL && s_device_port < 0)
+        if (wheel_pad(p->pad_type[port]) && s_device_port < 0)
             s_device_port = port;
     if (s_device_port < 0) {
         backend_close();
-        set_status("Off", "No port is set to the Wheel controller type.");
+        set_status("Off", "No port is set to the Wheel or JogCon controller type.");
         return;
     }
     if (headless_run()) {
@@ -808,22 +853,30 @@ static float pedal_value(int axis) {
 
 /* The device drives the wheel port's frame itself (the SDL platform layer
  * samples its own gamepads before this hook runs; Psyz_PadsSet after it is
- * what the controllers send at this blank, as RR4_PAD_SCRIPT does). */
+ * what the controllers send at this blank, as RR4_PAD_SCRIPT does). The
+ * frame follows the pad type: the neGcon's analog steering and pedals for
+ * the Wheel, the JogCon's dial for the JogCon — the dial takes the same
+ * rotation mapping and soft lock, and its throttle stays digital as on
+ * the real controller (the game reads it from the bound buttons). */
 static void wheel_input_frame(int port) {
     PsyzPadInput in;
     char frame[PSYZ_PAD_BUF_LEN];
+    PsyzControllerKind kind =
+        s_cfg.pad_type[port] == RR4_PAD_WHEEL ? PSYZ_CTRL_NEGCON : PSYZ_CTRL_JOGCON;
 
     memset(&in, 0, sizeof(in));
     in.left_x = in.left_y = in.right_x = in.right_y = 0x80;
     in.steering = game_steering(backend_axis_value(s_cfg.axis[0]));
-    in.pedal[0] = pedal_value(s_cfg.axis[1]);
-    in.pedal[1] = pedal_value(s_cfg.axis[2]);
+    if (kind == PSYZ_CTRL_NEGCON) {
+        in.pedal[0] = pedal_value(s_cfg.axis[1]);
+        in.pedal[1] = pedal_value(s_cfg.axis[2]);
+    }
     for (int i = 0; i < RR4_PREFS_BUTTONS; i++) {
         int b = s_cfg.buttons[i];
         if (b >= 0 && backend_button_down(b))
             in.buttons |= 1u << i;
     }
-    if (Psyz_PadsBuildFrame(port, PSYZ_CTRL_NEGCON, &in, frame) == 0)
+    if (Psyz_PadsBuildFrame(port, kind, &in, frame) == 0)
         Psyz_PadsSet(port, frame, (int)sizeof(frame));
 }
 
@@ -856,7 +909,8 @@ static void apply_device(WheelPipe *w, float phys, float kick) {
     float out, strength = s_cfg.strength / 100.0f, hold = s_cfg.hold / 100.0f;
     long magnitude, coefficient;
 
-    out = (w->force + kick) * strength + soft_lock_force(phys) * (s_cfg.soft_lock / 100.0f);
+    out = (w->sign * w->magnitude + kick) * strength +
+          soft_lock_force(phys) * (s_cfg.soft_lock / 100.0f);
     if (!backend_damper_ok() && w->damper > 0.001f)
         out += -phys * 0.3f * hold * w->damper;
     if (s_cfg.invert)
@@ -870,9 +924,10 @@ static void apply_device(WheelPipe *w, float phys, float kick) {
 
 void Rr4WheelFfbField(int port, unsigned char actuator, int rumble_active) {
     WheelPipe *w;
-    float level, t_force, t_damper, tau, kick;
+    float level, t_mag, t_damper, tau, kick;
+    int klass, sign;
 
-    if (port < 0 || port > 1 || s_cfg.pad_type[port] != RR4_PAD_WHEEL)
+    if (port < 0 || port > 1 || !wheel_pad(s_cfg.pad_type[port]))
         return;
     w = &s_pipe[port];
     w->actuator = actuator;
@@ -888,17 +943,32 @@ void Rr4WheelFfbField(int port, unsigned char actuator, int rumble_active) {
         w->end_hold = 1.0f;
 
     level = w->level / 15.0f;
-    t_force = t_damper = 0.0f;
+    klass = !w->rumble || w->command == RR4_WHEEL_CMD_STOP ? WHEEL_CLASS_OFF
+           : w->command == RR4_WHEEL_CMD_HOLD              ? WHEEL_CLASS_HOLD
+                                                          : WHEEL_CLASS_FORCE;
+    sign = klass == WHEEL_CLASS_FORCE ? (w->command == RR4_WHEEL_CMD_RIGHT ? 1 : -1) : 0;
+
+    /* a direction reversal keeps only what the new level asks: the flip
+     * itself is immediate — the sign is never filtered — and this trims a
+     * stronger residue of the old direction so the new force is exact */
+    if (klass == WHEEL_CLASS_FORCE && w->force_class == WHEEL_CLASS_FORCE && sign != w->sign &&
+        w->magnitude > level)
+        w->magnitude = level;
+    /* a class change snaps the state to what the new command asks instead
+     * of gliding through the residue of the old one: silence at once */
+    if (klass != w->force_class) {
+        if (klass == WHEEL_CLASS_OFF)
+            w->magnitude = 0.0f;
+        w->force_class = klass;
+    }
+    w->sign = sign;
+
+    /* the game's steering resistance always opposes the input; the JogCon
+     * commands turn the dial, the wheel's force comes from the same
+     * direction the motor pushed it */
+    t_mag = klass == WHEEL_CLASS_FORCE ? level : 0.0f;
+    t_damper = klass == WHEEL_CLASS_HOLD ? level : 0.0f;
     if (w->rumble) {
-        /* the game's steering resistance always opposes the input; the
-         * JogCon commands turn the dial, the wheel's force comes from the
-         * same direction the motor pushed it */
-        if (w->command == RR4_WHEEL_CMD_RIGHT)
-            t_force = level;
-        else if (w->command == RR4_WHEEL_CMD_LEFT)
-            t_force = -level;
-        else if (w->command == RR4_WHEEL_CMD_HOLD)
-            t_damper = level;
         /* the race end re-arms the damper while the game's stream has
          * already gone silent (the dial parks where it stopped) */
         if (w->end_hold * 0.5f > t_damper)
@@ -908,22 +978,22 @@ void Rr4WheelFfbField(int port, unsigned char actuator, int rumble_active) {
             t_damper *= 1.0f - w->kick;
     }
     if (s_cfg.paused) {
-        t_force = 0.0f;
+        t_mag = 0.0f;
         t_damper = 0.0f;
     }
     /* the game's intentional jitter (level 12 and up subtracts a rand per
-     * tick, carparam.c) rides on level: filtering it harder when the road
-     * texture setting is off */
+     * tick, carparam.c) rides on the magnitude: filtering it harder when
+     * the road texture setting is off */
     tau = (float)s_cfg.smoothing * (s_cfg.texture ? 1.0f : 3.0f) / 1000.0f;
-    w->force = approach(w->force, t_force, tau, (float)s_cfg.dt);
-    w->damper = approach(w->damper, t_damper, tau, (float)s_cfg.dt);
+    w->magnitude = approach_magnitude(w->magnitude, t_mag, tau, (float)s_cfg.dt);
+    w->damper = approach_damper(w->damper, t_damper, tau, (float)s_cfg.dt);
     kick = w->rumble && w->kick > 0.001f ? 0.4f * w->kick : 0.0f;
 
     if (s_device_port == port && backend_open_ok()) {
         apply_device(w, backend_axis_value(s_cfg.axis[0]), kick);
     } else {
         /* no device (another platform, headless): what would be driven */
-        float out = (w->force + kick) * (s_cfg.strength / 100.0f);
+        float out = (w->sign * w->magnitude + kick) * (s_cfg.strength / 100.0f);
         if (s_cfg.invert)
             out = -out;
         w->out = (long)(clampf(out, -FFB_FORCE_CEILING, FFB_FORCE_CEILING) * 10000.0f);
@@ -937,7 +1007,9 @@ void Rr4WheelFfbPause(int paused) {
     if (paused) {
         for (int port = 0; port < 2; port++) {
             WheelPipe *w = &s_pipe[port];
-            w->force = w->damper = w->kick = w->end_hold = 0.0f;
+            w->sign = 0;
+            w->magnitude = w->damper = w->kick = w->end_hold = 0.0f;
+            w->force_class = WHEEL_CLASS_OFF;
             w->out = 0;
         }
         backend_effects(0, 0);
@@ -960,14 +1032,16 @@ void Rr4WheelFfbIdlePoll(void) {
 }
 
 int Rr4WheelFfbSnapshot(int port, Rr4WheelFfbState *out) {
-    if (port < 0 || port > 1 || s_cfg.pad_type[port] != RR4_PAD_WHEEL)
+    if (port < 0 || port > 1 || !wheel_pad(s_cfg.pad_type[port]))
         return 0;
     out->actuator = s_pipe[port].actuator;
     out->rumble_active = s_pipe[port].rumble;
     out->command = s_pipe[port].command;
     out->pulse = s_pipe[port].pulse;
     out->level = s_pipe[port].level;
-    out->force = s_pipe[port].force;
+    /* the effective signed force: the sign is immediate, the magnitude
+     * smoothed (the log shows the crisp flips) */
+    out->force = (float)s_pipe[port].sign * s_pipe[port].magnitude;
     out->damper = s_pipe[port].damper;
     out->out_force = s_pipe[port].out;
     out->exclusive = s_device_port == port && backend_open_ok() && backend_exclusive();
@@ -981,7 +1055,7 @@ int Rr4WheelFfbDevices(char names[][48], char ids[][48], int max) {
 void Rr4WheelFfbStatus(char brief[48], char status[192]) {
     if (s_device_port < 0) {
         snprintf(brief, 48, "Off");
-        snprintf(status, 192, "No port is set to the Wheel controller type.");
+        snprintf(status, 192, "No port is set to the Wheel or JogCon controller type.");
         return;
     }
 #ifndef _WIN32

@@ -62,14 +62,15 @@
  *                      dualshock, negcon, jogcon or wheel, e.g. "negcon" or
  *                      "digital,dualshock". Wheel is the neGcon's analog
  *                      steering and pedals with the port-side force
- *                      feedback path (wheel_ffb.c).
- *   RR4_FFB_LOG=file   with a port set to RR4_PAD_TYPE=wheel, one line per
- *                      changed actuator byte (the race tick): the mode
- *                      anchor, the byte, the decoded command and level, and
- *                      the force / damper the pipeline would drive. Runs
- *                      without a wheel, for tuning the effect vocabulary
- *                      (directional force at speed, hold when idle, the
- *                      0x8 / 0xC race start / end pulses).
+ *                      feedback path (wheel_ffb.c); jogcon also drives a
+ *                      force feedback wheel through the same path.
+ *   RR4_FFB_LOG=file   with a port set to RR4_PAD_TYPE=wheel or jogcon,
+ *                      one line per changed actuator byte (the race tick):
+ *                      the mode anchor, the byte, the decoded command and
+ *                      level, and the force / damper the pipeline would
+ *                      drive. Runs without a wheel, for tuning the effect
+ *                      vocabulary (directional force at speed, hold when
+ *                      idle, the 0x8 race start pulse).
  *   RR4_WATCH=list     with RR4_TRACE, also print globals by name: a comma
  *                      list of name[:size] (size 1, 2 or 4 bytes, default 4,
  *                      signed), e.g. "TitleSceneStage:2,FadeCountdown:2".

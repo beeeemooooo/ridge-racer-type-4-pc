@@ -5,32 +5,44 @@
 
 #include "preferences.h"
 
-/* The racing wheel as the port's fifth controller type (RR4_PAD_WHEEL).
+/* The racing wheel as a port-side force feedback path for two pad types.
  *
- * The game is presented with a neGcon (PsyzControllerKind 0x23), so it reads
- * 256-step analog steering and the analog I / II pedals. Its force feedback
- * does not come from that controller: the game composes the JogCon's dial
- * motor command (ControllerState5C.actuator44, game/system/pad.h) for a
- * player's pad every race tick regardless of the emulated type, so this
- * module taps that byte read-only each field and translates it to the
- * wheel:
+ * RR4_PAD_WHEEL presents the neGcon (PsyzControllerKind 0x23): 256-step
+ * analog steering and the analog I / II pedals. RR4_PAD_JOGCON presents
+ * the game's own JogCon (0xE3): the dial from the steering axis, digital
+ * throttle from the bound buttons as on the real controller.
+ *
+ * Both drive their force feedback from the same tap, not from the pad: the
+ * game composes the JogCon dial motor command (ControllerState5C.actuator44,
+ * game/system/pad.h) for a player's pad every race tick whatever the
+ * emulated type — with a JogCon pad it is exactly the byte the game sends
+ * the motor over the serial line — so this module reads it read-only each
+ * field and translates it to the wheel:
  *   0x1X / 0x2X  turn right / left: a signed constant force, the game's
  *                steering resistance (it always opposes the steering input)
  *   0x3X         hold: a velocity damper, not DuckStation's bang-bang hold
- *   0x0X         stop: the force ramps to zero (a shaped release)
+ *   0x0X         stop: the force releases at once (the stream went silent)
  *   0x8X         once at the race start: a brief torque release / kick
- *   0xCX         once at the race end: ramp down, then the damper re-arms
+ *   0xCX         an actuator-alignment pulse: ramp down, damper re-arms
  * The stream changes at the original race tick (RaceSlowTick, 30 Hz NTSC /
- * 25 Hz PAL), so the pipeline smooths it — a one-pole low-pass of
- * ffb_smoothing ms and a slew limit — and the device is updated every
- * field. rumbleActive50 gates it: outside a race the wheel rests at zero.
+ * 25 Hz PAL), so the pipeline smooths it — the force's magnitude through
+ * a one-pole low-pass of ffb_smoothing ms with a generous slew cap, its
+ * sign applied at once, the hold's damper leading in about a field — and
+ * the device is updated every field. rumbleActive50 gates it: outside a
+ * race the wheel rests at zero. With a JogCon pad the game also gates the
+ * direction by its own dial range (Options.wheel[i].range01): holds
+ * beyond the calibrated arc, directional force inside it — the decoder
+ * reads neither the dial nor its range and both streams decode correctly.
  *
  * Input: on Windows the configured DirectInput device is read directly
  * (dinput8.dll loaded at run time, so nothing is linked and other platforms
  * build unchanged) and drives the port's frame through
  * Psyz_PadsBuildFrame / Psyz_PadsSet — the same route the SDL platform
- * layer and RR4_PAD_SCRIPT use. Elsewhere (or without a device) the SDL
- * gamepad path keeps driving the port and force feedback is off. */
+ * layer and RR4_PAD_SCRIPT use: neGcon frames for the Wheel, JogCon
+ * frames for the JogCon. Elsewhere (or without a device) the SDL gamepad
+ * path keeps driving the port and force feedback is off. The game's own
+ * vibration option (Options.wheel[i].rumble02) scales the tapped level on
+ * top of the strength setting below. */
 
 /* The command nibble the game composed (src/main/system/pad3.c composes it
  * from the direction / level the race sets, src/main/car/carparam.c). */
@@ -53,20 +65,21 @@ typedef struct Rr4WheelFfbState {
     int pulse;                /* 0, or RR4_WHEEL_CMD_START / END while the
                                  one-tick gate is up */
     int level;                /* the strength nibble, 0..15 */
-    float force;              /* the smoothed signed force, -1..1 */
+    float force;              /* the effective signed force: the sign is
+                                 immediate, the magnitude smoothed */
     float damper;             /* the smoothed damper coefficient, 0..1 */
     long out_force;           /* the device magnitude after the gains, 0
                                  without a device */
     int exclusive;            /* the device is acquired exclusively */
 } Rr4WheelFfbState;
 
-/* 1 when the port runs the wheel (its pad type), 0 otherwise. */
+/* 1 when the port runs the wheel (its pad type is Wheel or JogCon). */
 int Rr4WheelFfbSnapshot(int port, Rr4WheelFfbState *out);
 
 /* Copies the wheel-relevant preferences (the pad types included, so a
- * headless RR4_PAD_TYPE=wheel run reaches the pipeline too) and opens /
- * closes the device the choice names. Called from Rr4PrefsApply and from
- * the diagnostics init. */
+ * headless RR4_PAD_TYPE=wheel or =jogcon run reaches the pipeline too) and
+ * opens / closes the device the choice names. Called from Rr4PrefsApply
+ * and from the diagnostics init. */
 void Rr4WheelFfbApply(const Rr4Prefs *prefs);
 
 /* Installs the per-blank input hook of an interactive run: it chains
@@ -80,7 +93,8 @@ void Rr4WheelFfbInstall(void);
 void Rr4WheelFfbSetFieldRate(double fields_per_second);
 
 /* One field of the tap: the game bytes of a player pad, read by the host
- * (which links the game). Ports that are not the Wheel type ignore it. */
+ * (which links the game). Ports whose type is not the Wheel or the JogCon
+ * ignore it. */
 void Rr4WheelFfbField(int port, unsigned char actuator, int rumble_active);
 
 /* While the settings panel runs no field is driven: this polls the device

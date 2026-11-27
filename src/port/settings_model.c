@@ -153,7 +153,7 @@ ACCESSORS(Linearity, NearestLinearity(p->axes[RR4_AXIS_STEERING].linearity),
 ACCESSORS(ForceFeedback, p->force_feedback != 0, p->force_feedback = i)
 
 static const ChoiceSetting kControls[] = {
-    {"Pad 1 controller", "Digital pad: the original pad. DualShock: the left stick steers. neGcon: the stick twists, right / left trigger press I / II. JogCon: the stick turns the dial. Wheel: a racing wheel with force feedback (its own settings appear below).",
+    {"Pad 1 controller", "Digital pad: the original pad. DualShock: the left stick steers. neGcon: the stick twists, right / left trigger press I / II. JogCon: the stick turns the dial — a racing wheel is driven by it with the same force feedback. Wheel: a racing wheel with analog pedals and force feedback (the wheel settings appear below).",
      COUNT_OF(kPadTypeNames), kPadTypeNames, Pad1Type, SetPad1Type, 0, 0},
     {"Pad 2 controller", "The second gamepad, as for pad 1. The game's own controller options set it up further.",
      COUNT_OF(kPadTypeNames), kPadTypeNames, Pad2Type, SetPad2Type, 0, 0},
@@ -191,9 +191,10 @@ static const char *const kFfbStrengthNames[] = {
 ACCESSORS(FfbStrength, (p->wheel_ffb_strength + 2) / 5 > 20 ? 20 : (p->wheel_ffb_strength + 2) / 5,
           p->wheel_ffb_strength = i * 5)
 
-static const int kFfbSmoothingMs[] = {0, 20, 40, 60, 80, 120, 160, 200};
-static const char *const kFfbSmoothingNames[] = {"0 (raw)", "20 ms", "40 ms", "60 ms",
-                                                 "80 ms", "120 ms", "160 ms", "200 ms"};
+static const int kFfbSmoothingMs[] = {0, 20, 30, 40, 60, 80, 120, 160, 200};
+static const char *const kFfbSmoothingNames[] = {"0 (raw)", "20 ms", "30 ms", "40 ms",
+                                                 "60 ms", "80 ms", "120 ms", "160 ms",
+                                                 "200 ms"};
 static int NearestSmoothing(int ms) {
     int best = 0;
     for (int i = 1; i < COUNT_OF(kFfbSmoothingMs); i++) {
@@ -344,9 +345,21 @@ static void StepWheelChoice(SettingsModel *m, int row, int direction) {
 }
 
 static int ControlWheelRows(const SettingsModel *m) {
-    return m->prefs.pad_type[0] == RR4_PAD_WHEEL || m->prefs.pad_type[1] == RR4_PAD_WHEEL
-               ? WHEEL_ROWS
-               : 0;
+    for (int port = 0; port < 2; port++)
+        if (m->prefs.pad_type[port] == RR4_PAD_WHEEL || m->prefs.pad_type[port] == RR4_PAD_JOGCON)
+            return WHEEL_ROWS;
+    return 0;
+}
+
+/* The pad type the wheel section serves: the first port set to the Wheel or
+ * the JogCon type — the one the device drives. The pedals only do something
+ * for the Wheel; the JogCon's throttle is digital, as on the real dial
+ * controller. */
+static int WheelSectionType(const SettingsModel *m) {
+    for (int port = 0; port < 2; port++)
+        if (m->prefs.pad_type[port] == RR4_PAD_WHEEL || m->prefs.pad_type[port] == RR4_PAD_JOGCON)
+            return m->prefs.pad_type[port];
+    return RR4_PAD_DIGITAL;
 }
 
 /* The rows after the pad choices: the wheel section (when a port is the
@@ -1090,9 +1103,14 @@ void SettingsModelRow(const SettingsModel *m, int row, SettingsRowView *v) {
                            : index == 0                 ? "First FFB wheel"
                            : m->wheel_devices[index - 1][0] ? m->wheel_devices[index - 1]
                                                             : "Not listed";
-                v->help = "The force feedback wheel the game drives. First FFB wheel takes the "
-                          "first one DirectInput reports; pick a named one to keep this port on "
-                          "it. Plug the wheel in and re-open this menu to list it.";
+                v->help = "The force feedback wheel the game drives, for the Wheel and the "
+                          "JogCon types alike. First FFB wheel takes the first one DirectInput "
+                          "reports; pick a named one to keep this port on it. Plug the wheel in "
+                          "and re-open this menu to list it. With the JogCon type, set the "
+                          "game's own controller option (Options, steering range) to its "
+                          "widest step so the directional force covers the whole dial — the "
+                          "narrow default range turns nearly all of it into the firm hold; "
+                          "the game's vibration option then scales these forces too.";
                 break;
             }
             case WHEEL_ROW_STRENGTH: {
@@ -1114,8 +1132,8 @@ void SettingsModelRow(const SettingsModel *m, int row, SettingsRowView *v) {
                                                    ? 0
                                                    : index];
                 v->help = "The game steps its motor command 30 times a second; this low-pass "
-                          "turns the steps into a continuous force at the wheel's own rate. "
-                          "0 keeps the raw steps.";
+                          "smooths the strength's steps into a continuous force at the wheel's "
+                          "own rate — the direction itself flips at once. 0 keeps the raw steps.";
                 break;
             }
             case WHEEL_ROW_DIRECTION:
@@ -1174,6 +1192,7 @@ void SettingsModelRow(const SettingsModel *m, int row, SettingsRowView *v) {
             default: { /* the axis rows: press Enter, then move the axis */
                 int axis = wheel_row - WHEEL_ROW_STEERING;
                 int binding = p->wheel_axis[axis];
+                int jogcon = WheelSectionType(m) == RR4_PAD_JOGCON;
                 v->kind = 2;
                 v->label = axis == 0 ? "Steering axis"
                           : axis == 1 ? "Throttle axis"
@@ -1182,10 +1201,21 @@ void SettingsModelRow(const SettingsModel *m, int row, SettingsRowView *v) {
                 v->value = v->capturing                              ? "Move the axis..."
                           : m->wheel_axis_names[axis][0] ? m->wheel_axis_names[axis]
                                                          : Rr4WheelFfbAxisName(binding);
-                snprintf(help, sizeof(help), "%s.",
-                         v->capturing ? "Move the axis to assign; Escape cancels"
-                                      : "The device's axis that drives it. Enter reassigns, "
-                                        "Backspace restores the default");
+                if (axis == 0)
+                    snprintf(help, sizeof(help), "%s.",
+                             v->capturing ? "Move the axis to assign; Escape cancels"
+                                          : "The device's axis that steers it (the neGcon's "
+                                            "twist, the JogCon's dial). Enter reassigns, "
+                                            "Backspace restores the default");
+                else if (jogcon)
+                    snprintf(help, sizeof(help), "%s",
+                             "Unused for the JogCon type: the game reads the throttle from the "
+                             "bound buttons, as the real dial controller did.");
+                else
+                    snprintf(help, sizeof(help), "%s.",
+                             v->capturing ? "Move the axis to assign; Escape cancels"
+                                          : "The device's axis that drives it. Enter reassigns, "
+                                            "Backspace restores the default");
                 v->help = help;
                 break;
             }
