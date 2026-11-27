@@ -1,9 +1,14 @@
 #include "settings_model.h"
+#include "wheel_ffb.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #define COUNT_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* Defined below (the wheel rows step before the settings tables); the
+ * model marks itself changed wherever a preference moved. */
+static void Changed(SettingsModel *m);
 
 /* ---- choice settings ---- */
 
@@ -122,12 +127,15 @@ static const ChoiceSetting kAudio[] = {
 };
 
 /* Controls: the controller each port emulates and how the host's analog
- * inputs drive it (the Rage Racer port's choices), then the bindings. */
+ * inputs drive it (the Rage Racer port's choices), then the bindings. A
+ * port set to the Wheel type adds the wheel section (device, force
+ * feedback tuning, mapping) before the bindings. */
 static int Pad1Type(const Rr4Prefs *p) { return p->pad_type[0]; }
 static void SetPad1Type(Rr4Prefs *p, int i) { p->pad_type[0] = i; }
 static int Pad2Type(const Rr4Prefs *p) { return p->pad_type[1]; }
 static void SetPad2Type(Rr4Prefs *p, int i) { p->pad_type[1] = i; }
-static const char *const kPadTypeNames[RR4_PAD_TYPES] = {"Digital pad", "DualShock", "neGcon", "JogCon"};
+static const char *const kPadTypeNames[RR4_PAD_TYPES] = {"Digital pad", "DualShock", "neGcon",
+                                                          "JogCon", "Wheel"};
 
 static const float kLinearity[] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f};
 static const char *const kLinearityNames[] = {"0 (linear)", "0.5", "1.0", "1.5", "2.0"};
@@ -145,7 +153,7 @@ ACCESSORS(Linearity, NearestLinearity(p->axes[RR4_AXIS_STEERING].linearity),
 ACCESSORS(ForceFeedback, p->force_feedback != 0, p->force_feedback = i)
 
 static const ChoiceSetting kControls[] = {
-    {"Pad 1 controller", "Digital pad: the original pad. DualShock: the left stick steers. neGcon: the stick twists, right / left trigger press I / II. JogCon: the stick turns the dial.",
+    {"Pad 1 controller", "Digital pad: the original pad. DualShock: the left stick steers. neGcon: the stick twists, right / left trigger press I / II. JogCon: the stick turns the dial. Wheel: a racing wheel with force feedback (its own settings appear below).",
      COUNT_OF(kPadTypeNames), kPadTypeNames, Pad1Type, SetPad1Type, 0, 0},
     {"Pad 2 controller", "The second gamepad, as for pad 1. The game's own controller options set it up further.",
      COUNT_OF(kPadTypeNames), kPadTypeNames, Pad2Type, SetPad2Type, 0, 0},
@@ -155,10 +163,207 @@ static const ChoiceSetting kControls[] = {
             kSwitchNames, ForceFeedback),
 };
 
+/* ---- the wheel section (a port set to the Wheel type) ---- */
+
+/* Its rows, in the order the page lists them. */
 enum {
-    CONTROL_ROW_DEVICE = COUNT_OF(kControls), /* Keyboard / Controller list */
-    CONTROL_ROW_BINDINGS,                     /* first binding row */
+    WHEEL_ROW_DEVICE = 0,
+    WHEEL_ROW_STRENGTH,
+    WHEEL_ROW_SMOOTHING,
+    WHEEL_ROW_DIRECTION,
+    WHEEL_ROW_TEXTURE,
+    WHEEL_ROW_HOLD,
+    WHEEL_ROW_SOFT_LOCK,
+    WHEEL_ROW_ROTATION,
+    WHEEL_ROW_STATUS,
+    WHEEL_ROW_STEERING,
+    WHEEL_ROW_THROTTLE,
+    WHEEL_ROW_BRAKE,
+    WHEEL_ROWS,
 };
+
+/* The strength scales the whole force vocabulary; 100% of the setting is
+ * 80% of the driver's nominal torque (wheel_ffb.c's ceiling), a margin the
+ * game's strength-15 tuning never needs. */
+static const char *const kFfbStrengthNames[] = {
+    "Off", "5%",  "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%",
+    "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"};
+ACCESSORS(FfbStrength, (p->wheel_ffb_strength + 2) / 5 > 20 ? 20 : (p->wheel_ffb_strength + 2) / 5,
+          p->wheel_ffb_strength = i * 5)
+
+static const int kFfbSmoothingMs[] = {0, 20, 40, 60, 80, 120, 160, 200};
+static const char *const kFfbSmoothingNames[] = {"0 (raw)", "20 ms", "40 ms", "60 ms",
+                                                 "80 ms", "120 ms", "160 ms", "200 ms"};
+static int NearestSmoothing(int ms) {
+    int best = 0;
+    for (int i = 1; i < COUNT_OF(kFfbSmoothingMs); i++) {
+        int d = kFfbSmoothingMs[i] - ms, b = kFfbSmoothingMs[best] - ms;
+        if (d * d < b * b)
+            best = i;
+    }
+    return best;
+}
+ACCESSORS(FfbSmoothing, NearestSmoothing(p->wheel_ffb_smoothing),
+          p->wheel_ffb_smoothing = kFfbSmoothingMs[i])
+
+static const char *const kFfbDirectionNames[] = {"Normal", "Inverted"};
+ACCESSORS(FfbInvert, p->wheel_ffb_invert != 0, p->wheel_ffb_invert = i)
+
+static const char *const kTextureNames[] = {"Authentic", "Smoothed"};
+ACCESSORS(Texture, p->wheel_road_texture != 0, p->wheel_road_texture = i)
+
+static const char *const kPercent10Names[] = {"Off", "10%", "20%", "30%", "40%", "50%",
+                                              "60%", "70%", "80%", "90%", "100%"};
+ACCESSORS(HoldStrength, (p->wheel_hold_strength + 5) / 10 > 10 ? 10 : (p->wheel_hold_strength + 5) / 10,
+          p->wheel_hold_strength = i * 10)
+ACCESSORS(SoftLock, (p->wheel_soft_lock + 5) / 10 > 10 ? 10 : (p->wheel_soft_lock + 5) / 10,
+          p->wheel_soft_lock = i * 10)
+
+static const int kRotationDeg[] = {270, 360, 540, 720, 900, 1080};
+static const char *const kRotationNames[] = {"270", "360", "540", "720", "900", "1080"};
+static int NearestRotation(int deg) {
+    int best = 0;
+    for (int i = 1; i < COUNT_OF(kRotationDeg); i++) {
+        int d = kRotationDeg[i] - deg, b = kRotationDeg[best] - deg;
+        if (d * d < b * b)
+            best = i;
+    }
+    return best;
+}
+ACCESSORS(Rotation, NearestRotation(p->wheel_rotation), p->wheel_rotation = kRotationDeg[i])
+
+/* The device the preferences name, as an index into the host's list: 0 is
+ * the first force feedback wheel found, i + 1 the listed device i, -1 a
+ * saved wheel that is not in the list. */
+static int WheelDeviceIndex(const SettingsModel *m) {
+    if (!m->prefs.wheel_device[0])
+        return 0;
+    for (int i = 0; i < m->wheel_device_count; i++)
+        if (!strcmp(m->prefs.wheel_device, m->wheel_device_ids[i]))
+            return i + 1;
+    return -1;
+}
+
+static void StepWheelDevice(SettingsModel *m, int direction) {
+    int index = WheelDeviceIndex(m), next;
+    int count = 1 + (m->wheel_device_count > SETTINGS_WHEEL_DEVICES_MAX
+                         ? SETTINGS_WHEEL_DEVICES_MAX
+                         : m->wheel_device_count);
+
+    next = index + direction;
+    if (next < 0)
+        next = 0;
+    if (next > count - 1)
+        next = count - 1;
+    if (next == index)
+        return;
+    snprintf(m->prefs.wheel_device, sizeof(m->prefs.wheel_device), "%s",
+             next == 0 ? "" : m->wheel_device_ids[next - 1]);
+    m->status[0] = '\0';
+    Changed(m);
+}
+
+/* One stepped wheel row (left / right / Enter); the status and axis rows
+ * are not stepped. */
+static void StepWheelChoice(SettingsModel *m, int row, int direction) {
+    Rr4Prefs *p = &m->prefs;
+
+    switch (row) {
+    case WHEEL_ROW_DEVICE:
+        StepWheelDevice(m, direction);
+        return;
+    case WHEEL_ROW_STRENGTH: {
+        int i = GetFfbStrength(p);
+        i += direction;
+        if (i < 0) i = 0;
+        if (i > 20) i = 20;
+        if (i != GetFfbStrength(p)) {
+            SetFfbStrength(p, i);
+            m->status[0] = '\0';
+            Changed(m);
+        }
+        return;
+    }
+    case WHEEL_ROW_SMOOTHING: {
+        int i = GetFfbSmoothing(p);
+        i = (i + direction + COUNT_OF(kFfbSmoothingMs)) % COUNT_OF(kFfbSmoothingMs);
+        if (i != GetFfbSmoothing(p)) {
+            SetFfbSmoothing(p, i);
+            m->status[0] = '\0';
+            Changed(m);
+        }
+        return;
+    }
+    case WHEEL_ROW_DIRECTION:
+        SetFfbInvert(p, GetFfbInvert(p) ? 0 : 1);
+        m->status[0] = '\0';
+        Changed(m);
+        return;
+    case WHEEL_ROW_TEXTURE:
+        SetTexture(p, GetTexture(p) ? 0 : 1);
+        m->status[0] = '\0';
+        Changed(m);
+        return;
+    case WHEEL_ROW_HOLD: {
+        int i = GetHoldStrength(p);
+        i += direction;
+        if (i < 0) i = 0;
+        if (i > 10) i = 10;
+        if (i != GetHoldStrength(p)) {
+            SetHoldStrength(p, i);
+            m->status[0] = '\0';
+            Changed(m);
+        }
+        return;
+    }
+    case WHEEL_ROW_SOFT_LOCK: {
+        int i = GetSoftLock(p);
+        i += direction;
+        if (i < 0) i = 0;
+        if (i > 10) i = 10;
+        if (i != GetSoftLock(p)) {
+            SetSoftLock(p, i);
+            m->status[0] = '\0';
+            Changed(m);
+        }
+        return;
+    }
+    case WHEEL_ROW_ROTATION: {
+        int i = GetRotation(p);
+        i = (i + direction + COUNT_OF(kRotationDeg)) % COUNT_OF(kRotationDeg);
+        if (i != GetRotation(p)) {
+            SetRotation(p, i);
+            m->status[0] = '\0';
+            Changed(m);
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+static int ControlWheelRows(const SettingsModel *m) {
+    return m->prefs.pad_type[0] == RR4_PAD_WHEEL || m->prefs.pad_type[1] == RR4_PAD_WHEEL
+               ? WHEEL_ROWS
+               : 0;
+}
+
+/* The rows after the pad choices: the wheel section (when a port is the
+ * Wheel type), then the input device and its bindings. */
+static int ControlDeviceRow(const SettingsModel *m) {
+    return COUNT_OF(kControls) + ControlWheelRows(m);
+}
+
+static int ControlBindingsRow(const SettingsModel *m) { return ControlDeviceRow(m) + 1; }
+
+static int ControlWheelRow(const SettingsModel *m, int row) {
+    int wheel = ControlWheelRows(m);
+
+    if (!wheel || row < COUNT_OF(kControls) || row >= COUNT_OF(kControls) + wheel)
+        return -1;
+    return row - COUNT_OF(kControls);
+}
 
 /* Controls rows after the device row, in the order a racer reads them. */
 static const int kControlOrder[RR4_PREFS_BUTTONS] = {
@@ -256,7 +461,7 @@ int SettingsContentRows(const SettingsModel *m) {
     int count;
     switch (m->page) {
     case SETTINGS_PAGE_CONTROLS:
-        return CONTROL_ROW_BINDINGS + RR4_PREFS_BUTTONS;
+        return ControlBindingsRow(m) + RR4_PREFS_BUTTONS;
     case SETTINGS_PAGE_DISC:
         return DISC_ROWS;
     case SETTINGS_PAGE_LINK:
@@ -284,6 +489,7 @@ void SettingsModelOpen(SettingsModel *m, const Rr4Prefs *prefs, const char *moun
     m->mounted = mounted;
     m->open = 1;
     m->dirty = 1;
+    m->capture_axis = -1;
 }
 
 void SettingsModelClose(SettingsModel *m) {
@@ -338,12 +544,15 @@ void SettingsModelSwitchPage(SettingsModel *m, int page) {
     m->row = 0;
     m->scroll = 0;
     m->capturing = 0;
+    m->capture_axis = -1;
     m->editing = 0;
     m->status[0] = '\0';
     m->dirty = 1;
 }
 
 static int *DeviceBindings(Rr4Prefs *p, int device) {
+    if (device == SETTINGS_DEVICE_WHEEL)
+        return p->wheel_buttons;
     return device == SETTINGS_DEVICE_CONTROLLER ? p->buttons : p->keys;
 }
 
@@ -379,6 +588,16 @@ static void ResetPage(SettingsModel *m) {
         memcpy(p->pad_type, d->pad_type, sizeof(p->pad_type));
         p->force_feedback = d->force_feedback;
         memcpy(p->axes, d->axes, sizeof(p->axes));
+        /* the wheel section (its bindings are the listed device's above) */
+        snprintf(p->wheel_device, sizeof(p->wheel_device), "%s", d->wheel_device);
+        p->wheel_ffb_strength = d->wheel_ffb_strength;
+        p->wheel_ffb_smoothing = d->wheel_ffb_smoothing;
+        p->wheel_ffb_invert = d->wheel_ffb_invert;
+        p->wheel_road_texture = d->wheel_road_texture;
+        p->wheel_hold_strength = d->wheel_hold_strength;
+        p->wheel_soft_lock = d->wheel_soft_lock;
+        p->wheel_rotation = d->wheel_rotation;
+        memcpy(p->wheel_axis, d->wheel_axis, sizeof(p->wheel_axis));
         break;
     case SETTINGS_PAGE_AUDIO:
         p->volume = d->volume;
@@ -397,7 +616,9 @@ static void ResetPage(SettingsModel *m) {
     }
     snprintf(m->status, sizeof(m->status), "%s restored to defaults.",
              m->page == SETTINGS_PAGE_CONTROLS
-                 ? (m->device == SETTINGS_DEVICE_CONTROLLER ? "Controller bindings" : "Keyboard bindings")
+                 ? (m->device == SETTINGS_DEVICE_CONTROLLER ? "Controller bindings"
+                   : m->device == SETTINGS_DEVICE_WHEEL     ? "Wheel bindings"
+                                                            : "Keyboard bindings")
                  : SettingsPageName(m->page));
     if (memcmp(&before, p, sizeof(before)))
         Changed(m);
@@ -489,11 +710,23 @@ static void Activate(SettingsModel *m) {
         return;
     }
     switch (m->page) {
-    case SETTINGS_PAGE_CONTROLS:
-        if (m->row < CONTROL_ROW_DEVICE) {
+    case SETTINGS_PAGE_CONTROLS: {
+        int wheel_row = ControlWheelRow(m, m->row);
+        if (m->row < COUNT_OF(kControls)) {
             StepChoice(m, m->row, 1);
-        } else if (m->row == CONTROL_ROW_DEVICE) {
-            m->device = !m->device;
+        } else if (wheel_row >= 0) {
+            if (wheel_row < WHEEL_ROW_STATUS)
+                StepWheelChoice(m, wheel_row, 1);
+            else if (wheel_row >= WHEEL_ROW_STEERING) {
+                /* the axis rows: press-to-assign from the device; the host
+                 * starts the capture and feeds the axis it saw back */
+                m->capturing = 1;
+                m->capture_axis = wheel_row - WHEEL_ROW_STEERING;
+                m->status[0] = '\0';
+                m->dirty = 1;
+            }
+        } else if (m->row == ControlDeviceRow(m)) {
+            m->device = (m->device + 1) % 3;
             m->dirty = 1;
         } else {
             m->capturing = 1;
@@ -501,6 +734,7 @@ static void Activate(SettingsModel *m) {
             m->dirty = 1;
         }
         break;
+    }
     case SETTINGS_PAGE_REPLAYS:
         ActivateReplayRow(m);
         break;
@@ -534,10 +768,14 @@ static void Step(SettingsModel *m, int direction) {
     if (m->row >= SettingsContentRows(m))
         return;
     if (m->page == SETTINGS_PAGE_CONTROLS) {
-        if (m->row < CONTROL_ROW_DEVICE) {
+        int wheel_row = ControlWheelRow(m, m->row);
+        if (m->row < COUNT_OF(kControls)) {
             StepChoice(m, m->row, direction);
-        } else if (m->row == CONTROL_ROW_DEVICE) {
-            m->device = !m->device;
+        } else if (wheel_row >= 0) {
+            if (wheel_row < WHEEL_ROW_STATUS)
+                StepWheelChoice(m, wheel_row, direction);
+        } else if (m->row == ControlDeviceRow(m)) {
+            m->device = (m->device + 1) % 3;
             m->dirty = 1;
         }
         return;
@@ -557,14 +795,35 @@ static void Step(SettingsModel *m, int direction) {
     StepChoice(m, m->row, direction);
 }
 
+/* Backspace: the selected binding (or the wheel axis) back to its default,
+ * swapping a duplicate as a rebind does. */
 static void ClearBinding(SettingsModel *m) {
     int button, *bindings;
     const int *defaults;
+    int wheel_row = ControlWheelRow(m, m->row);
 
-    if (m->page != SETTINGS_PAGE_CONTROLS || m->row < CONTROL_ROW_BINDINGS ||
-        m->row >= CONTROL_ROW_BINDINGS + RR4_PREFS_BUTTONS)
+    if (m->page != SETTINGS_PAGE_CONTROLS)
         return;
-    button = kControlOrder[m->row - CONTROL_ROW_BINDINGS];
+    if (wheel_row >= WHEEL_ROW_STEERING) {
+        const Rr4Prefs *d = Rr4PrefsDefaults();
+        int axis = wheel_row - WHEEL_ROW_STEERING;
+        int previous = m->prefs.wheel_axis[axis];
+        if (previous == d->wheel_axis[axis])
+            return;
+        for (int i = 0; i < RR4_WHEEL_AXES; i++)
+            if (i != axis && m->prefs.wheel_axis[i] == d->wheel_axis[axis])
+                m->prefs.wheel_axis[i] = previous;
+        m->prefs.wheel_axis[axis] = d->wheel_axis[axis];
+        snprintf(m->status, sizeof(m->status), "%s axis restored to its default.",
+                 axis == WHEEL_ROW_STEERING - WHEEL_ROW_STEERING ? "Steering"
+                 : axis == WHEEL_ROW_THROTTLE - WHEEL_ROW_STEERING ? "Throttle"
+                                                                    : "Brake");
+        Changed(m);
+        return;
+    }
+    if (m->row < ControlBindingsRow(m) || m->row >= ControlBindingsRow(m) + RR4_PREFS_BUTTONS)
+        return;
+    button = kControlOrder[m->row - ControlBindingsRow(m)];
     bindings = DeviceBindings(&m->prefs, m->device);
     defaults = DeviceBindings((Rr4Prefs *)Rr4PrefsDefaults(), m->device);
     if (bindings[button] == defaults[button])
@@ -638,10 +897,11 @@ void SettingsModelDo(SettingsModel *m, SettingsAction action) {
 static int Capture(SettingsModel *m, int device, int binding) {
     int button, *bindings, previous;
 
-    if (!m->open || !m->capturing || m->device != device || m->page != SETTINGS_PAGE_CONTROLS ||
-        m->row < CONTROL_ROW_BINDINGS || m->row >= CONTROL_ROW_BINDINGS + RR4_PREFS_BUTTONS)
+    if (!m->open || !m->capturing || m->capture_axis >= 0 || m->device != device ||
+        m->page != SETTINGS_PAGE_CONTROLS || m->row < ControlBindingsRow(m) ||
+        m->row >= ControlBindingsRow(m) + RR4_PREFS_BUTTONS)
         return 0;
-    button = kControlOrder[m->row - CONTROL_ROW_BINDINGS];
+    button = kControlOrder[m->row - ControlBindingsRow(m)];
     bindings = DeviceBindings(&m->prefs, device);
     previous = bindings[button];
     m->capturing = 0;
@@ -671,6 +931,39 @@ int SettingsModelCaptureButton(SettingsModel *m, int binding) {
     if (binding < 0)
         return 0;
     return Capture(m, SETTINGS_DEVICE_CONTROLLER, binding);
+}
+
+int SettingsModelCaptureWheelButton(SettingsModel *m, int button) {
+    if (button < 0)
+        return 0;
+    return Capture(m, SETTINGS_DEVICE_WHEEL, button);
+}
+
+/* The host saw an axis move while an axis row was capturing (the model
+ * asked for it with Enter; the host feeds what the device did). */
+int SettingsModelCaptureWheelAxis(SettingsModel *m, int axis) {
+    static const char *const kAxisLabels[RR4_WHEEL_AXES] = {"Steering", "Throttle", "Brake"};
+    int target, previous;
+
+    if (!m->open || !m->capturing || m->capture_axis < 0 || m->page != SETTINGS_PAGE_CONTROLS)
+        return 0;
+    target = m->capture_axis;
+    previous = m->prefs.wheel_axis[target];
+    m->capturing = 0;
+    m->capture_axis = -1;
+    m->dirty = 1;
+    /* As a button rebind: whoever held the axis gets ours. */
+    for (int i = 0; i < RR4_WHEEL_AXES; i++) {
+        if (i != target && m->prefs.wheel_axis[i] == axis) {
+            m->prefs.wheel_axis[i] = previous;
+            snprintf(m->status, sizeof(m->status), "Swapped with the %s axis.", kAxisLabels[i]);
+        }
+    }
+    if (previous != axis) {
+        m->prefs.wheel_axis[target] = axis;
+        Changed(m);
+    }
+    return 1;
 }
 
 static const char *BaseName(const char *path) {
@@ -741,6 +1034,15 @@ void SettingsModelSetLinkStatus(SettingsModel *m, const char *brief, const char 
         m->dirty = 1;
 }
 
+void SettingsModelSetWheelStatus(SettingsModel *m, const char *brief, const char *status) {
+    if (!brief || !status || (!strcmp(m->wheel_brief, brief) && !strcmp(m->wheel_status, status)))
+        return;
+    snprintf(m->wheel_brief, sizeof(m->wheel_brief), "%s", brief);
+    snprintf(m->wheel_status, sizeof(m->wheel_status), "%s", status);
+    if (m->page == SETTINGS_PAGE_CONTROLS)
+        m->dirty = 1;
+}
+
 /* ---- views ---- */
 
 void SettingsModelRow(const SettingsModel *m, int row, SettingsRowView *v) {
@@ -768,7 +1070,7 @@ void SettingsModelRow(const SettingsModel *m, int row, SettingsRowView *v) {
     }
     switch (m->page) {
     case SETTINGS_PAGE_CONTROLS:
-        if (row < CONTROL_ROW_DEVICE) {
+        if (row < COUNT_OF(kControls)) {
             int index = kControls[row].get(&m->prefs);
             if (index < 0 || index >= kControls[row].count)
                 index = 0;
@@ -776,26 +1078,147 @@ void SettingsModelRow(const SettingsModel *m, int row, SettingsRowView *v) {
             v->label = kControls[row].label;
             v->value = kControls[row].names[index];
             v->help = kControls[row].help;
-        } else if (row == CONTROL_ROW_DEVICE) {
+        } else if (ControlWheelRow(m, row) >= 0) {
+            int wheel_row = ControlWheelRow(m, row);
+            const Rr4Prefs *p = &m->prefs;
+            switch (wheel_row) {
+            case WHEEL_ROW_DEVICE: {
+                int index = WheelDeviceIndex(m);
+                v->kind = 1;
+                v->label = "Wheel device";
+                v->value = index < 0                    ? "Not listed"
+                           : index == 0                 ? "First FFB wheel"
+                           : m->wheel_devices[index - 1][0] ? m->wheel_devices[index - 1]
+                                                            : "Not listed";
+                v->help = "The force feedback wheel the game drives. First FFB wheel takes the "
+                          "first one DirectInput reports; pick a named one to keep this port on "
+                          "it. Plug the wheel in and re-open this menu to list it.";
+                break;
+            }
+            case WHEEL_ROW_STRENGTH: {
+                int index = GetFfbStrength(p);
+                v->kind = 1;
+                v->label = "FFB strength";
+                v->value = kFfbStrengthNames[index < 0 || index > 20 ? 0 : index];
+                v->help = "Peak torque of the steering forces. 100% of the setting is 80% of "
+                          "the driver's nominal maximum, a margin for strong bases: the game's "
+                          "top level was tuned for the JogCon's small motor, so 25% is the "
+                          "starting point.";
+                break;
+            }
+            case WHEEL_ROW_SMOOTHING: {
+                int index = GetFfbSmoothing(p);
+                v->kind = 1;
+                v->label = "FFB smoothing";
+                v->value = kFfbSmoothingNames[index < 0 || index >= (int)COUNT_OF(kFfbSmoothingNames)
+                                                   ? 0
+                                                   : index];
+                v->help = "The game steps its motor command 30 times a second; this low-pass "
+                          "turns the steps into a continuous force at the wheel's own rate. "
+                          "0 keeps the raw steps.";
+                break;
+            }
+            case WHEEL_ROW_DIRECTION:
+                v->kind = 1;
+                v->label = "FFB direction";
+                v->value = kFfbDirectionNames[GetFfbInvert(p) ? 1 : 0];
+                v->help = "The force sign is driver-dependent: if the wheel pushes with the "
+                          "turn instead of against it, invert it and feel again.";
+                break;
+            case WHEEL_ROW_TEXTURE:
+                v->kind = 1;
+                v->label = "Road texture";
+                v->value = kTextureNames[GetTexture(p) ? 0 : 1];
+                v->help = "Authentic keeps the game's random steering jitter (its level 12 and "
+                          "up subtracts a little force each tick, the JogCon's buzz). Smoothed "
+                          "filters it out.";
+                break;
+            case WHEEL_ROW_HOLD:
+                v->kind = 1;
+                v->label = "Hold strength";
+                v->value = kPercent10Names[GetHoldStrength(p) < 0 || GetHoldStrength(p) > 10
+                                               ? 0
+                                               : GetHoldStrength(p)];
+                v->help = "The drag the wheel resists with while the game holds its dial in "
+                          "place (no steering input at speed, menus during a race).";
+                break;
+            case WHEEL_ROW_SOFT_LOCK:
+                v->kind = 1;
+                v->label = "Soft lock strength";
+                v->value =
+                    kPercent10Names[GetSoftLock(p) < 0 || GetSoftLock(p) > 10 ? 0 : GetSoftLock(p)];
+                v->help = "With more wheel travel than the game's 270-degree steering arc, the "
+                          "force that ramps up past full lock, so the wheel stops where the "
+                          "JogCon's dial would.";
+                break;
+            case WHEEL_ROW_ROTATION: {
+                int index = GetRotation(p);
+                v->kind = 1;
+                v->label = "Wheel rotation";
+                v->value =
+                    kRotationNames[index < 0 || index >= (int)COUNT_OF(kRotationNames) ? 0 : index];
+                v->help = "The wheel's own lock-to-lock travel. The game's full steering arc is "
+                          "270 degrees of it; more travel steers finer inside the arc, clamps "
+                          "at full lock past it and sets where the soft lock begins.";
+                break;
+            }
+            case WHEEL_ROW_STATUS:
+                v->kind = 3;
+                v->label = "Wheel status";
+                v->value = m->wheel_brief[0] ? m->wheel_brief : "Off";
+                snprintf(help, sizeof(help), "%.240s",
+                         m->wheel_status[0] ? m->wheel_status
+                                            : "No port is set to the Wheel controller type.");
+                v->help = help;
+                break;
+            default: { /* the axis rows: press Enter, then move the axis */
+                int axis = wheel_row - WHEEL_ROW_STEERING;
+                int binding = p->wheel_axis[axis];
+                v->kind = 2;
+                v->label = axis == 0 ? "Steering axis"
+                          : axis == 1 ? "Throttle axis"
+                                      : "Brake axis";
+                v->capturing = m->capturing && m->row == row;
+                v->value = v->capturing                              ? "Move the axis..."
+                          : m->wheel_axis_names[axis][0] ? m->wheel_axis_names[axis]
+                                                         : Rr4WheelFfbAxisName(binding);
+                snprintf(help, sizeof(help), "%s.",
+                         v->capturing ? "Move the axis to assign; Escape cancels"
+                                      : "The device's axis that drives it. Enter reassigns, "
+                                        "Backspace restores the default");
+                v->help = help;
+                break;
+            }
+            }
+        } else if (row == ControlDeviceRow(m)) {
+            static const char *const kDeviceNames[3] = {"Keyboard", "Controller", "Wheel"};
             v->kind = 1;
             v->label = "Input device";
-            v->value = m->device == SETTINGS_DEVICE_CONTROLLER ? "Controller" : "Keyboard";
-            v->help = "Choose whose bindings are listed. Pad 1 reads both.";
+            v->value = kDeviceNames[m->device >= 0 && m->device < 3 ? m->device : 0];
+            v->help = "Choose whose bindings are listed. Pad 1 reads both gamepads; the "
+                      "wheel's bindings are its own device's buttons and hats.";
         } else {
-            int button = kControlOrder[row - CONTROL_ROW_BINDINGS];
+            int button = kControlOrder[row - ControlBindingsRow(m)];
             int keyboard = m->device == SETTINGS_DEVICE_KEYBOARD;
+            int wheel = m->device == SETTINGS_DEVICE_WHEEL;
             const Rr4Prefs *d = Rr4PrefsDefaults();
-            int binding = keyboard ? m->prefs.keys[button] : m->prefs.buttons[button];
-            int fallback = keyboard ? d->keys[button] : d->buttons[button];
+            int binding = keyboard ? m->prefs.keys[button]
+                          : wheel   ? m->prefs.wheel_buttons[button]
+                                    : m->prefs.buttons[button];
+            int fallback = keyboard ? d->keys[button]
+                          : wheel   ? d->wheel_buttons[button]
+                                    : d->buttons[button];
 
             v->kind = 2;
             v->label = Rr4PrefsButtonLabel(button);
             v->capturing = m->capturing && row == m->row;
             v->value = v->capturing ? (keyboard ? "Press a key..." : "Press a button...")
-                       : keyboard  ? Rr4PrefsKeyName(binding)
-                                   : Rr4PrefsGamepadName(binding);
+                       : wheel    ? Rr4WheelFfbButtonName(binding)
+                       : keyboard ? Rr4PrefsKeyName(binding)
+                                  : Rr4PrefsGamepadName(binding);
             snprintf(help, sizeof(help), "Default: %s. Enter rebinds, Backspace restores the default.",
-                     keyboard ? Rr4PrefsKeyName(fallback) : Rr4PrefsGamepadName(fallback));
+                     wheel ? Rr4WheelFfbButtonName(fallback)
+                           : keyboard ? Rr4PrefsKeyName(fallback) : Rr4PrefsGamepadName(fallback));
             if (v->capturing)
                 snprintf(help, sizeof(help), "%s",
                          keyboard ? "Press the new key. Escape cancels."
@@ -971,7 +1394,7 @@ void SettingsModelPointer(SettingsModel *m, float x, float y, int click) {
             return;
         if (row < SettingsContentRows(m) && m->page != SETTINGS_PAGE_DISC && m->page != SETTINGS_PAGE_REPLAYS &&
             (m->page != SETTINGS_PAGE_LINK || row == LINK_ROW_MODE) &&
-            (m->page != SETTINGS_PAGE_CONTROLS || row < CONTROL_ROW_DEVICE))
+            (m->page != SETTINGS_PAGE_CONTROLS || row < ControlDeviceRow(m)))
             Step(m, x < SettingsValueCentre() ? -1 : 1);
         else
             Activate(m);

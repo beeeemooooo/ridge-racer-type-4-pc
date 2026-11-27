@@ -1,4 +1,5 @@
 #include "diagnostics_parse.h"
+#include "preferences.h"
 
 #include <psyz.h>
 #include <psyz/input.h>
@@ -322,25 +323,26 @@ unsigned Rr4DiagParseGraphics(const char *list) {
     return bits;
 }
 
-int Rr4DiagParsePadTypes(const char *list, int kinds[2]) {
+int Rr4DiagParsePadTypes(const char *list, int types[2]) {
     static const struct {
         const char *name;
-        int kind;
-    } kKinds[] = {{"digital", PSYZ_CTRL_DIGITAL_PAD}, {"dualshock", PSYZ_CTRL_ANALOG_PAD},
-                  {"negcon", PSYZ_CTRL_NEGCON}, {"jogcon", PSYZ_CTRL_JOGCON}};
+        int type;
+    } kTypes[] = {{"digital", RR4_PAD_DIGITAL},     {"dualshock", RR4_PAD_DUALSHOCK},
+                  {"negcon", RR4_PAD_NEGCON},       {"jogcon", RR4_PAD_JOGCON},
+                  {"wheel", RR4_PAD_WHEEL}};
     const char *item;
     size_t length;
     int ports = 0;
 
     while (ports < 2 && NextItem(&list, &item, &length)) {
-        kinds[ports] = PSYZ_CTRL_DIGITAL_PAD;
+        types[ports] = RR4_PAD_DIGITAL;
         for (size_t i = 0;; i++) {
-            if (i == sizeof(kKinds) / sizeof(kKinds[0])) {
+            if (i == sizeof(kTypes) / sizeof(kTypes[0])) {
                 fprintf(stderr, "RR4_PAD_TYPE: unknown controller \"%.*s\"\n", (int)length, item);
                 break;
             }
-            if (strlen(kKinds[i].name) == length && !strncmp(kKinds[i].name, item, length)) {
-                kinds[ports] = kKinds[i].kind;
+            if (strlen(kTypes[i].name) == length && !strncmp(kTypes[i].name, item, length)) {
+                types[ports] = kTypes[i].type;
                 break;
             }
         }

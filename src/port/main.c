@@ -61,6 +61,7 @@
 #include <string.h>
 #include "rr/video_timing.h"
 #include "rr/release.h"
+#include "game/system/pad.h"
 #include "disc_check.h"
 #include "host_log.h"
 #include "memory_cards.h"
@@ -68,6 +69,7 @@
 #include "preferences.h"
 #include "settings_overlay.h"
 #include "replay_session.h"
+#include "wheel_ffb.h"
 #if RR4_DIAGNOSTICS
 #include "diagnostics.h"
 #endif
@@ -128,6 +130,13 @@ static void host_vsync(void) {
 #else
     quitting = Psyz_QuitRequested();
 #endif
+    /* The wheel's force tap, read-only: the game composes the JogCon dial
+     * motor command (actuator44) for a player pad every race tick whatever
+     * controller the port emulates (carparam.c); the port's wheel pipeline
+     * upsample it to the field rate. Ports that are not the Wheel type
+     * ignore the values (wheel_ffb.c). */
+    Rr4WheelFfbField(0, PlayerControllers[0].actuator44, PlayerControllers[0].rumbleActive50);
+    Rr4WheelFfbField(1, PlayerControllers[1].actuator44, PlayerControllers[1].rumbleActive50);
     if (quitting) {
         Rr4Log("ridge-racer-type-4-pc: exit after %ld vsyncs\n", frame_count);
         exit(0);
@@ -284,6 +293,10 @@ int main(int argc, char **argv) {
 #if RR4_DIAGNOSTICS
     Rr4DiagnosticsInit(&prefs, interactive);
 #endif
+    /* The wheel's input hook chains the diagnostics script input; it only
+     * replaces the wheel port's frame when a device is open. */
+    if (interactive)
+        Rr4WheelFfbInstall();
     {
         /* The release of the mounted disc (rr/release.h, from its
          * SYSTEM.CNF), and the video timing for the whole run
@@ -301,6 +314,8 @@ int main(int argc, char **argv) {
             ntsc = !strcmp(video, "ntsc");
         ntsc = RrReleaseSelect(release ? release->release : RR_RELEASE_PAL, ntsc);
         Psyz_GpuSetNtscPalPicture(ntsc && !RR_RELEASE_JP);
+        /* the wheel's filters run in field time (49.75 Hz PAL / 59.82 NTSC) */
+        Rr4WheelFfbSetFieldRate(ntsc ? 59.82 : 49.75);
         if (interactive)
             Rr4Log("ridge-racer-type-4-pc: %s (%s)\n", GameReleaseProfile->name, GameReleaseProfile->productCode);
         Rr4LinkStart(&prefs, ntsc, GameReleaseProfile->productCode);

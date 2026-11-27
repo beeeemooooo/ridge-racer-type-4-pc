@@ -41,12 +41,16 @@ typedef enum Rr4VideoTimingPref {
 /* What each controller port emulates (PsyZ PsyzControllerKind). The PAL
  * release reads all four: the digital pad, the DUAL SHOCK in analog mode
  * (left stick steers), the neGcon (twist steers, analog I / II / L) and the
- * JogCon (dial steers, force feedback). */
+ * JogCon (dial steers, force feedback). The Wheel is a port-side type (a
+ * racing wheel presented as the neGcon: 256-step analog steering and analog
+ * I / II pedals) whose force feedback comes from the game's JogCon motor
+ * command instead of the gamepad rumble (wheel_ffb.h). */
 typedef enum Rr4PadType {
     RR4_PAD_DIGITAL = 0,
     RR4_PAD_DUALSHOCK = 1,
     RR4_PAD_NEGCON = 2,
     RR4_PAD_JOGCON = 3,
+    RR4_PAD_WHEEL = 4, /* the same PsyZ kind as the neGcon */
     RR4_PAD_TYPES
 } Rr4PadType;
 
@@ -73,6 +77,14 @@ enum {
     RR4_AXES = 3,
 };
 
+/* The wheel (a pad set to the Wheel type, wheel_ffb.h): its device choice
+ * and the feel of its force feedback. */
+enum {
+    RR4_WHEEL_AXES = 3, /* steering, throttle, brake axis indices */
+    /* A device identity (DirectInput instance GUID string) */
+    RR4_WHEEL_DEVICE_MAX = 64,
+};
+
 typedef struct Rr4Prefs {
     /* [graphics] */
     unsigned scale; /* internal resolution: 0 (auto: the window's), 1, 2, 4, 6 or 8 */
@@ -95,6 +107,17 @@ typedef struct Rr4Prefs {
     int pad_type[2];  /* Rr4PadType of pad 1 and pad 2 */
     int force_feedback; /* gamepad rumble for the game's motors */
     Rr4AxisPref axes[RR4_AXES];
+    /* [wheel] the FFB wheel of a port set to the Wheel type */
+    char wheel_device[RR4_WHEEL_DEVICE_MAX]; /* instance GUID, "" = first */
+    int wheel_ffb_strength;  /* % of the safe ceiling (wheel_ffb.h) */
+    int wheel_ffb_smoothing;  /* ms of low-pass, 0 = the raw 30 Hz steps */
+    int wheel_ffb_invert;     /* the direction sign, calibrated per driver */
+    int wheel_road_texture;   /* keep the game's random steering jitter */
+    int wheel_hold_strength;  /* % scaling the game's hold (0x3) command */
+    int wheel_soft_lock;     /* % of the ramp past the game's steering arc */
+    int wheel_rotation;      /* the wheel's lock-to-lock degrees */
+    int wheel_axis[RR4_WHEEL_AXES];         /* device axis indices */
+    int wheel_buttons[RR4_PREFS_BUTTONS];   /* device button indices */
     /* [link] */
     int link_mode; /* Rr4LinkPref */
     unsigned link_port;
@@ -151,7 +174,9 @@ const char *Rr4PrefsPath(void);
  * effect when window_ready is non-zero. */
 void Rr4PrefsApply(const Rr4Prefs *prefs, int window_ready);
 
-/* Controller types: PsyZ kind, TOML name ("digital" ...), display name. */
+/* Controller types: PsyZ kind, TOML name ("digital" ...), display name. The
+ * Wheel maps to the neGcon's kind: it is a port-side input and force path
+ * (wheel_ffb.h), so Rr4PadTypeFromKind answers the neGcon. */
 int Rr4PadTypeKind(int type);
 int Rr4PadTypeFromKind(int kind);
 const char *Rr4PadTypeKey(int type);

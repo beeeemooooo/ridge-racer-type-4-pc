@@ -11,6 +11,7 @@
 
 #include "preferences.h"
 #include "link.h"
+#include "wheel_ffb.h"
 
 #include <SDL3/SDL.h>
 #include <psyz.h>
@@ -66,6 +67,7 @@ static const struct {
     {"dualshock", "DualShock", PSYZ_CTRL_ANALOG_PAD},
     {"negcon", "neGcon", PSYZ_CTRL_NEGCON},
     {"jogcon", "JogCon", PSYZ_CTRL_JOGCON},
+    {"wheel", "Wheel", PSYZ_CTRL_NEGCON},
 };
 
 static int ValidPadType(int type) { return type >= 0 && type < RR4_PAD_TYPES ? type : RR4_PAD_DIGITAL; }
@@ -102,6 +104,36 @@ void Rr4PrefsCaptureDefaults(void) {
     /* 60 Hz: the PAL disc at the NTSC release's timing and car data. */
     s_defaults.video_timing = RR4_VIDEO_NTSC;
     s_defaults.link_port = RR4_LINK_DEFAULT_PORT;
+    /* The wheel: the game's strength 15 was tuned for the JogCon's small
+     * geared motor, so a fraction of the effect's nominal maximum is the
+     * safe starting point for a wheel base (wheel_ffb.h). */
+    s_defaults.wheel_ffb_strength = 25;
+    s_defaults.wheel_ffb_smoothing = 60;
+    s_defaults.wheel_road_texture = 1;
+    s_defaults.wheel_hold_strength = 50;
+    s_defaults.wheel_soft_lock = 60;
+    s_defaults.wheel_rotation = 270;
+    s_defaults.wheel_axis[0] = 0;
+    s_defaults.wheel_axis[1] = 1;
+    s_defaults.wheel_axis[2] = 2;
+    /* The usual DirectInput layout: the face buttons 0..3, the shoulders
+     * 4..7, 8 / 9 select / start, and the first hat's four directions. */
+    for (int i = 0; i < RR4_PREFS_BUTTONS; i++)
+        s_defaults.wheel_buttons[i] = -1;
+    s_defaults.wheel_buttons[0] = 6;  /* L2 */
+    s_defaults.wheel_buttons[1] = 7;  /* R2 */
+    s_defaults.wheel_buttons[2] = 4;  /* L1 */
+    s_defaults.wheel_buttons[3] = 5;  /* R1 */
+    s_defaults.wheel_buttons[4] = 3;  /* Triangle */
+    s_defaults.wheel_buttons[5] = 2;  /* Circle */
+    s_defaults.wheel_buttons[6] = 0;  /* Cross */
+    s_defaults.wheel_buttons[7] = 1;  /* Square */
+    s_defaults.wheel_buttons[8] = 8;  /* Select */
+    s_defaults.wheel_buttons[11] = 9; /* Start */
+    s_defaults.wheel_buttons[12] = 128; /* Up: hat 1 */
+    s_defaults.wheel_buttons[13] = 129; /* Right */
+    s_defaults.wheel_buttons[14] = 130; /* Down */
+    s_defaults.wheel_buttons[15] = 131; /* Left */
     for (int i = 0; i < RR4_AXES; i++) {
         s_defaults.axes[i].saturation = 1.0f;
         s_defaults.axes[i].scaling = 1.0f;
@@ -210,6 +242,21 @@ static int ParseFlag(char *value, int *out) {
     if (!ParseInt(value, &v) || v > 1)
         return 0;
     *out = v;
+    return 1;
+}
+
+/* An index that may be -1 (unbound): strtol, with ParseValue's trailing
+ * rules. */
+static int ParseIndex(char *value, int low, int high, int *out) {
+    char *end = NULL;
+    long parsed;
+
+    errno = 0;
+    parsed = strtol(value, &end, 10);
+    end = Trim(end);
+    if (errno || end == value || (*end && *end != '#') || parsed < low || parsed > high)
+        return 0;
+    *out = (int)parsed;
     return 1;
 }
 
@@ -349,6 +396,58 @@ static int ParseValue(Rr4Prefs *p, const char *section, const char *key, char *v
                 return ParseFloat(value, &a->linearity, -2.0f, 2.0f);
             if (!strcmp(key + n + 1, "scaling"))
                 return ParseFloat(value, &a->scaling, 0.01f, 10.0f);
+        }
+        return 1;
+    }
+    if (!strcmp(section, "wheel")) {
+        if (!strcmp(key, "device"))
+            return ParseString(value, p->wheel_device, sizeof(p->wheel_device));
+        if (!strcmp(key, "ffb_strength")) {
+            if (!ParseInt(value, &v) || v > 100)
+                return 0;
+            p->wheel_ffb_strength = v;
+            return 1;
+        }
+        if (!strcmp(key, "ffb_smoothing")) {
+            if (!ParseInt(value, &v) || v > 200)
+                return 0;
+            p->wheel_ffb_smoothing = v;
+            return 1;
+        }
+        if (!strcmp(key, "ffb_invert"))
+            return ParseFlag(value, &p->wheel_ffb_invert);
+        if (!strcmp(key, "road_texture"))
+            return ParseFlag(value, &p->wheel_road_texture);
+        if (!strcmp(key, "hold_strength")) {
+            if (!ParseInt(value, &v) || v > 100)
+                return 0;
+            p->wheel_hold_strength = v;
+            return 1;
+        }
+        if (!strcmp(key, "soft_lock")) {
+            if (!ParseInt(value, &v) || v > 100)
+                return 0;
+            p->wheel_soft_lock = v;
+            return 1;
+        }
+        if (!strcmp(key, "rotation")) {
+            if (!ParseInt(value, &v) || v < 270 || v > 1080)
+                return 0;
+            p->wheel_rotation = v;
+            return 1;
+        }
+        for (int i = 0; i < RR4_WHEEL_AXES; i++) {
+            static const char *const kWheelAxes[RR4_WHEEL_AXES] = {
+                "steering_axis", "throttle_axis", "brake_axis"};
+            if (!strcmp(key, kWheelAxes[i]))
+                return ParseIndex(value, -1, 63, &p->wheel_axis[i]);
+        }
+        if (!strncmp(key, "button_", 7)) {
+            for (int i = 0; i < RR4_PREFS_BUTTONS; i++) {
+                if (!strcmp(key + 7, kButtonKeys[i]))
+                    return ParseIndex(value, -1, 255, &p->wheel_buttons[i]);
+            }
+            return 0;
         }
         return 1;
     }
@@ -521,7 +620,9 @@ int Rr4PrefsSaveFile(const Rr4Prefs *p, const char *path) {
             "[audio]\n"
             "volume = %u\n"
             "mute = %s\n\n"
-            "# controller_1 / controller_2: digital, dualshock, negcon or jogcon.\n"
+            "# controller_1 / controller_2: digital, dualshock, negcon, jogcon or\n"
+            "# wheel (a racing wheel: neGcon steering and pedals, force feedback\n"
+            "# from the game's JogCon motor).\n"
             "# The axes shape the left stick (neGcon twist, JogCon dial) and the\n"
             "# right / left trigger (neGcon I / II) as DuckStation's modifiers.\n"
             "[input]\n"
@@ -541,6 +642,31 @@ int Rr4PrefsSaveFile(const Rr4Prefs *p, const char *path) {
         fprintf(file, "%s_deadzone = %g\n%s_saturation = %g\n%s_linearity = %g\n%s_scaling = %g\n",
                 kAxisKeys[i], p->axes[i].deadzone, kAxisKeys[i], p->axes[i].saturation, kAxisKeys[i],
                 p->axes[i].linearity, kAxisKeys[i], p->axes[i].scaling);
+    /* The FFB wheel of a port set to "wheel" (wheel_ffb.h): the force
+     * pipeline's tuning and the device mapping. */
+    fputs("\n[wheel]\n"
+          "# device: the instance GUID of the force feedback wheel, or \"\" for\n"
+          "# the first one found. The axes are the device's axis indices, the\n"
+          "# buttons its button indices (128..131 are the first hat's directions,\n"
+          "# -1 unbound).\n"
+          "device = ", file);
+    WriteString(file, p->wheel_device);
+    fprintf(file,
+            "\nffb_strength = %d\n"
+            "ffb_smoothing = %d\n"
+            "ffb_invert = %s\n"
+            "road_texture = %s\n"
+            "hold_strength = %d\n"
+            "soft_lock = %d\n"
+            "rotation = %d\n"
+            "steering_axis = %d\n"
+            "throttle_axis = %d\n"
+            "brake_axis = %d\n",
+            p->wheel_ffb_strength, p->wheel_ffb_smoothing, Bool(p->wheel_ffb_invert),
+            Bool(p->wheel_road_texture), p->wheel_hold_strength, p->wheel_soft_lock,
+            p->wheel_rotation, p->wheel_axis[0], p->wheel_axis[1], p->wheel_axis[2]);
+    for (int i = 0; i < RR4_PREFS_BUTTONS; i++)
+        fprintf(file, "button_%s = %d\n", kButtonKeys[i], p->wheel_buttons[i]);
     fprintf(file, "\n# Link cable over the network: mode off, host (wait on port) or join\n"
                   "# (connect to address:port)\n[link]\nmode = \"%s\"\nport = %u\naddress = ",
             p->link_mode == RR4_LINK_HOST ? "host" : p->link_mode == RR4_LINK_JOIN ? "join" : "off",
@@ -769,6 +895,9 @@ void Rr4PrefsApply(const Rr4Prefs *p, int window_ready) {
     if (window_ready)
         Psyz_SetFullscreen_SDL3(p->fullscreen != 0);
     Rr4LinkApply(p);
+    /* The wheel's device, gains and mapping (a port set to the Wheel type;
+     * its input and force run from the same preferences, wheel_ffb.h). */
+    Rr4WheelFfbApply(p);
 }
 
 /* ---- names ---- */

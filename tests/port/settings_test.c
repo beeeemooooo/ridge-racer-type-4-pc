@@ -31,8 +31,12 @@ static int failures;
     } while (0)
 
 enum { BTN_L2 = 0, BTN_CROSS = 6, BTN_UP = 12 };
-/* Controls page: four controller rows, the device row, the bindings. */
-enum { CONTROLS_DEVICE = 4, CONTROLS_BINDINGS = 5 };
+/* Controls page without the wheel: four controller rows, the device row,
+ * the bindings. With a Wheel port, twelve wheel rows are inserted at 4
+ * (device, tuning, status, the three axes), moving these down. */
+enum { CONTROLS_DEVICE = 4, CONTROLS_BINDINGS = 5,
+       WHEEL_DEVICE = 4, WHEEL_STATUS = 12, WHEEL_STEERING = 13,
+       WHEEL_PAGE_DEVICE = 16, WHEEL_PAGE_BINDINGS = 17 };
 
 static void Do(SettingsModel *m, SettingsAction a, int times) {
     while (times-- > 0)
@@ -51,6 +55,11 @@ static void TestDefaults(void) {
     CHECK(!d->depth_buffer);
     CHECK(d->pad_type[0] == RR4_PAD_DIGITAL && d->pad_type[1] == RR4_PAD_DIGITAL);
     CHECK(d->force_feedback == 1);
+    CHECK(d->wheel_ffb_strength == 25 && d->wheel_ffb_smoothing == 60 && d->wheel_rotation == 270);
+    CHECK(d->wheel_road_texture == 1 && !d->wheel_ffb_invert);
+    CHECK(d->wheel_hold_strength == 50 && d->wheel_soft_lock == 60);
+    CHECK(d->wheel_axis[0] == 0 && d->wheel_axis[1] == 1 && d->wheel_axis[2] == 2);
+    CHECK(d->wheel_buttons[6] == 0 && d->wheel_buttons[11] == 9 && d->wheel_buttons[12] == 128);
     CHECK(d->axes[RR4_AXIS_STEERING].linearity == 0.5f && d->axes[RR4_AXIS_THROTTLE].linearity == 0.0f);
     for (int i = 0; i < RR4_AXES; i++)
         CHECK(d->axes[i].deadzone == 0.0f && d->axes[i].saturation == 1.0f && d->axes[i].scaling == 1.0f);
@@ -195,7 +204,7 @@ static void TestControlsPage(void) {
     CHECK(v.kind == 1 && !strcmp(v.label, "Pad 1 controller") && !strcmp(v.value, "Digital pad"));
     Do(&m, SETTINGS_RIGHT, 2);
     CHECK(m.prefs.pad_type[0] == RR4_PAD_NEGCON);
-    Do(&m, SETTINGS_LEFT, 3);
+    Do(&m, SETTINGS_RIGHT, 1);
     CHECK(m.prefs.pad_type[0] == RR4_PAD_JOGCON);
     SettingsModelRow(&m, 0, &v);
     CHECK(!strcmp(v.value, "JogCon"));
@@ -267,6 +276,104 @@ static void TestControlsPage(void) {
     Do(&m, SETTINGS_ACTIVATE, 1);
     CHECK(m.prefs.buttons[BTN_CROSS] == d->buttons[BTN_CROSS]);
     CHECK(m.prefs.keys[BTN_UP] == SDL_SCANCODE_I);
+}
+
+/* The Controls page's wheel section: it appears when a port is the Wheel
+ * type, its tuning rows step, the axes are assigned by moving the device's
+ * axis (fed back through SettingsModelCaptureWheelAxis) and the wheel's
+ * buttons bind like the keyboard's. */
+static void TestWheelPage(void) {
+    SettingsModel m;
+    SettingsRowView v;
+    Rr4Prefs prefs = *Rr4PrefsDefaults();
+    const Rr4Prefs *d = Rr4PrefsDefaults();
+
+    prefs.pad_type[0] = RR4_PAD_WHEEL;
+    SettingsModelOpen(&m, &prefs, NULL);
+    SettingsModelSwitchPage(&m, SETTINGS_PAGE_CONTROLS);
+    CHECK(SettingsContentRows(&m) == WHEEL_PAGE_BINDINGS + RR4_PREFS_BUTTONS);
+    /* the pad row shows the type; the device row lists "first" */
+    SettingsModelRow(&m, 0, &v);
+    CHECK(!strcmp(v.value, "Wheel"));
+    SettingsModelRow(&m, WHEEL_DEVICE, &v);
+    CHECK(!strcmp(v.label, "Wheel device") && !strcmp(v.value, "First FFB wheel"));
+    /* strength steps in fives, clamped at both ends */
+    SettingsModelSelect(&m, WHEEL_DEVICE + 1);
+    SettingsModelRow(&m, m.row, &v);
+    CHECK(!strcmp(v.label, "FFB strength") && !strcmp(v.value, "25%"));
+    Do(&m, SETTINGS_RIGHT, 1);
+    CHECK(m.prefs.wheel_ffb_strength == 30);
+    Do(&m, SETTINGS_LEFT, 7);
+    CHECK(m.prefs.wheel_ffb_strength == 0);
+    Do(&m, SETTINGS_LEFT, 1);
+    CHECK(m.prefs.wheel_ffb_strength == 0); /* clamps */
+    Do(&m, SETTINGS_RIGHT, 21);
+    CHECK(m.prefs.wheel_ffb_strength == 100);
+    /* smoothing and rotation wrap through their lists */
+    SettingsModelSelect(&m, WHEEL_DEVICE + 2);
+    SettingsModelRow(&m, m.row, &v);
+    CHECK(!strcmp(v.label, "FFB smoothing") && !strcmp(v.value, "60 ms"));
+    Do(&m, SETTINGS_RIGHT, 1);
+    CHECK(m.prefs.wheel_ffb_smoothing == 80);
+    SettingsModelSelect(&m, WHEEL_DEVICE + 7);
+    Do(&m, SETTINGS_RIGHT, 1);
+    CHECK(m.prefs.wheel_rotation == 360);
+    /* direction and texture are switches */
+    SettingsModelSelect(&m, WHEEL_DEVICE + 3);
+    Do(&m, SETTINGS_ACTIVATE, 1);
+    CHECK(m.prefs.wheel_ffb_invert == 1);
+    SettingsModelSelect(&m, WHEEL_DEVICE + 4);
+    Do(&m, SETTINGS_ACTIVATE, 1);
+    CHECK(!m.prefs.wheel_road_texture);
+    /* the status row shows what the host reports */
+    SettingsModelSelect(&m, WHEEL_STATUS);
+    SettingsModelSetWheelStatus(&m, "MOZA R5", "Connected: force feedback active.");
+    SettingsModelRow(&m, m.row, &v);
+    CHECK(v.kind == 3 && !strcmp(v.value, "MOZA R5") && strstr(v.help, "active"));
+    /* an axis row: Enter asks for the device's axis to move */
+    SettingsModelSelect(&m, WHEEL_STEERING);
+    SettingsModelRow(&m, m.row, &v);
+    CHECK(!strcmp(v.label, "Steering axis"));
+    Do(&m, SETTINGS_ACTIVATE, 1);
+    CHECK(m.capturing && m.capture_axis == 0);
+    CHECK(SettingsModelCaptureWheelAxis(&m, 7) == 1);
+    CHECK(m.prefs.wheel_axis[0] == 7 && !m.capturing && m.capture_axis < 0);
+    /* a duplicate swaps with the row that held it */
+    SettingsModelSelect(&m, WHEEL_STEERING + 1);
+    Do(&m, SETTINGS_ACTIVATE, 1);
+    CHECK(SettingsModelCaptureWheelAxis(&m, 7) == 1);
+    CHECK(m.prefs.wheel_axis[1] == 7 && m.prefs.wheel_axis[0] == 1);
+    /* Backspace restores the default, swapping back */
+    SettingsModelSelect(&m, WHEEL_STEERING);
+    Do(&m, SETTINGS_CLEAR, 1);
+    CHECK(m.prefs.wheel_axis[0] == 0 && m.prefs.wheel_axis[1] == 7);
+    /* the wheel's buttons bind from its own device */
+    SettingsModelSelect(&m, WHEEL_PAGE_DEVICE);
+    Do(&m, SETTINGS_ACTIVATE, 2);
+    CHECK(m.device == SETTINGS_DEVICE_WHEEL);
+    SettingsModelRow(&m, m.row, &v);
+    CHECK(!strcmp(v.value, "Wheel"));
+    SettingsModelSelect(&m, WHEEL_PAGE_BINDINGS + 4); /* Cross in the order list */
+    SettingsModelRow(&m, m.row, &v);
+    CHECK(!strcmp(v.label, "Cross") && strstr(v.help, "Default:"));
+    Do(&m, SETTINGS_ACTIVATE, 1);
+    CHECK(m.capturing);
+    CHECK(SettingsModelCaptureWheelButton(&m, 40) == 1);
+    CHECK(m.prefs.wheel_buttons[BTN_CROSS] == 40 && !m.capturing);
+    Do(&m, SETTINGS_CLEAR, 1);
+    CHECK(m.prefs.wheel_buttons[BTN_CROSS] == d->wheel_buttons[BTN_CROSS]);
+    /* the section disappears when no port is the Wheel type */
+    m.prefs.pad_type[0] = RR4_PAD_NEGCON;
+    CHECK(SettingsContentRows(&m) == CONTROLS_BINDINGS + RR4_PREFS_BUTTONS);
+    /* restore brings the section's defaults back */
+    m.prefs.pad_type[0] = RR4_PAD_WHEEL;
+    m.prefs.wheel_ffb_strength = 100;
+    m.prefs.wheel_rotation = 1080;
+    SettingsModelSelect(&m, SettingsContentRows(&m));
+    Do(&m, SETTINGS_ACTIVATE, 1);
+    CHECK(m.prefs.wheel_ffb_strength == 25 && m.prefs.wheel_rotation == 270);
+    CHECK(m.prefs.wheel_ffb_invert == 0 && m.prefs.wheel_road_texture == 1);
+    SettingsModelClose(&m);
 }
 
 static void TestAudioAndDisc(void) {
@@ -428,6 +535,31 @@ static void TestLinkPage(const char *dir) {
     CHECK(Rr4LinkParse("off", &mode, address, sizeof(address), &port) && mode == RR4_LINK_OFF);
     CHECK(!Rr4LinkParse("join:", &mode, address, sizeof(address), &port));
     CHECK(!Rr4LinkParse("client", &mode, address, sizeof(address), &port));
+
+    /* [wheel] round trip: the tuning, the device identity and the mapping
+     * (negative indices are the unbound axes and buttons). */
+    {
+        Rr4Prefs w = *Rr4PrefsDefaults(), loaded;
+        w.wheel_ffb_strength = 60;
+        w.wheel_ffb_smoothing = 120;
+        w.wheel_ffb_invert = 1;
+        w.wheel_road_texture = 0;
+        w.wheel_hold_strength = 30;
+        w.wheel_soft_lock = 100;
+        w.wheel_rotation = 900;
+        snprintf(w.wheel_device, sizeof(w.wheel_device), "{12345678-90AB-CDEF-1234-567890ABCDEF}");
+        w.wheel_axis[0] = 3;
+        w.wheel_axis[1] = -1;
+        w.wheel_axis[2] = 5;
+        w.wheel_buttons[BTN_CROSS] = 40;
+        w.wheel_buttons[BTN_UP] = 130;
+        w.wheel_buttons[BTN_L2] = -1;
+        snprintf(path, sizeof(path), "%s/wheel.toml", dir);
+        CHECK(Rr4PrefsSaveFile(&w, path));
+        loaded = *Rr4PrefsDefaults();
+        CHECK(Rr4PrefsLoadFile(&loaded, path));
+        CHECK(!memcmp(&loaded, &w, sizeof(loaded)));
+    }
 }
 
 static void TestPointer(void) {
@@ -522,20 +654,20 @@ static void TestPrefsFile(const char *dir) {
     CHECK(q.keys[BTN_CROSS] == 7);
     CHECK(!Rr4PrefsLoadFile(&q, "/nonexistent/rr4.toml"));
 
-    /* [input]: unknown controllers and out-of-range axes are skipped. */
+    /* [input]: unknown controllers are skipped; the wheel is a type. */
     snprintf(path, sizeof(path), "%s/input.toml", dir);
     f = fopen(path, "w");
     CHECK(f != NULL);
     if (f) {
         fputs("[input]\ncontroller_1 = \"dualshock\"\ncontroller_2 = \"wheel\"\n"
-              "force_feedback = false\nsteering_deadzone = 1.5\nsteering_linearity = 1\n"
-              "throttle_saturation = 0.9\nbrake_scaling = abc\n",
+              "controller_1 = \"notacon\"\nforce_feedback = false\nsteering_deadzone = 1.5\n"
+              "steering_linearity = 1\nthrottle_saturation = 0.9\nbrake_scaling = abc\n",
               f);
         fclose(f);
     }
     q = *Rr4PrefsDefaults();
     CHECK(Rr4PrefsLoadFile(&q, path));
-    CHECK(q.pad_type[0] == RR4_PAD_DUALSHOCK && q.pad_type[1] == RR4_PAD_DIGITAL);
+    CHECK(q.pad_type[0] == RR4_PAD_DUALSHOCK && q.pad_type[1] == RR4_PAD_WHEEL);
     CHECK(!q.force_feedback);
     CHECK(q.axes[RR4_AXIS_STEERING].deadzone == 0.0f && q.axes[RR4_AXIS_STEERING].linearity == 1.0f);
     CHECK(q.axes[RR4_AXIS_THROTTLE].saturation == 0.9f && q.axes[RR4_AXIS_BRAKE].scaling == 1.0f);
@@ -664,6 +796,7 @@ int main(int argc, char **argv) {
     TestDepthBufferRow();
     TestUnavailable();
     TestControlsPage();
+    TestWheelPage();
     TestAudioAndDisc();
     TestLinkPage(dir);
     TestPointer();

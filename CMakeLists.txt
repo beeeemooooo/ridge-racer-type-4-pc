@@ -39,6 +39,9 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 elseif(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:C>:/Gy>" "$<$<COMPILE_LANGUAGE:C>:/Gw>")
+    # Parallel builds share one PDB: without /FS cl.exe fails with
+    # C1090 (PDB API call failed) when two compilations write it at once.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C>:/FS>")
 endif()
 
 if(APPLE)
@@ -82,6 +85,7 @@ add_library(rr4_host STATIC
     src/port/settings_replays.c
     src/port/settings_raster.c
     src/port/settings_overlay.c
+    src/port/wheel_ffb.c
 )
 target_include_directories(rr4_host
     PUBLIC

@@ -50,7 +50,13 @@ typedef enum SettingsAction {
 enum {
     SETTINGS_DEVICE_KEYBOARD = 0,
     SETTINGS_DEVICE_CONTROLLER = 1,
+    SETTINGS_DEVICE_WHEEL = 2, /* the wheel's own DirectInput bindings */
 };
+
+/* The Controls page's wheel section: the FFB devices the host enumerated
+ * (display name and instance GUID string the preferences save) and the
+ * device's axis names for the mapping rows. */
+enum { SETTINGS_WHEEL_DEVICES_MAX = 8 };
 
 /* Replays page: Save replay, then the saved replays (Enter plays one). The
  * host lists them (SettingsReplayOps, settings_replays.h) and carries out
@@ -80,6 +86,15 @@ typedef struct SettingsModel {
     int scroll;             /* first visible content row */
     int device;             /* Controls page: which bindings are listed */
     int capturing;          /* waiting for a key or button for the row */
+    int capture_axis;       /* while capturing: the wheel axis row (-1 none);
+                               the host starts the device capture and feeds
+                               what it saw back through the functions below */
+    char wheel_devices[SETTINGS_WHEEL_DEVICES_MAX][48];
+    char wheel_device_ids[SETTINGS_WHEEL_DEVICES_MAX][48];
+    int wheel_device_count; /* the host fills these in when the panel opens */
+    char wheel_axis_names[RR4_WHEEL_AXES][32];
+    char wheel_brief[48];   /* the wheel device, as the host last reported */
+    char wheel_status[192];
     int dirty;              /* needs repainting */
     int changed;            /* prefs changed since the host last applied */
     int edited;             /* prefs changed since the panel opened */
@@ -121,6 +136,14 @@ void SettingsModelSelect(SettingsModel *model, int row);
  * for the other device are ignored. Returns 1 if consumed. */
 int SettingsModelCaptureKey(SettingsModel *model, int scancode);
 int SettingsModelCaptureButton(SettingsModel *model, int binding);
+/* The wheel's device capture: the axis that moved / the DirectInput button
+ * that was pressed for the selected row. Returns 1 if consumed. */
+int SettingsModelCaptureWheelAxis(SettingsModel *model, int axis);
+int SettingsModelCaptureWheelButton(SettingsModel *model, int button);
+/* The host's view of the wheel device (the Controls page's wheel section,
+ * shown while a port is the Wheel type): a short value ("MOZA R5 FFB") and
+ * the whole line for the help. */
+void SettingsModelSetWheelStatus(SettingsModel *model, const char *brief, const char *status);
 /* The image dialog finished: path, or NULL when cancelled. A CUE file that
  * check_disc accepts becomes the image at the next start. */
 void SettingsModelDiscChosen(SettingsModel *model, const char *path);

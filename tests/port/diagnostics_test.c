@@ -124,10 +124,13 @@ static void TestGraphicsAndPads(void) {
     CHECK(Rr4DiagParseGraphics("aa, filter") == (RR4_GRAPHICS_AA | RR4_GRAPHICS_FILTER));
     CHECK(Rr4DiagParseGraphics("") == 0);
 
-    CHECK(Rr4DiagParsePadTypes("negcon", kinds) == 1 && kinds[0] == PSYZ_CTRL_NEGCON);
-    CHECK(Rr4DiagParsePadTypes("digital,dualshock,jogcon", kinds) == 2 && kinds[0] == PSYZ_CTRL_DIGITAL_PAD &&
-          kinds[1] == PSYZ_CTRL_ANALOG_PAD);
-    CHECK(Rr4DiagParsePadTypes("wheel", kinds) == 1 && kinds[0] == PSYZ_CTRL_DIGITAL_PAD);
+    CHECK(Rr4DiagParsePadTypes("negcon", kinds) == 1 && kinds[0] == RR4_PAD_NEGCON);
+    CHECK(Rr4DiagParsePadTypes("digital,dualshock,jogcon", kinds) == 2 && kinds[0] == RR4_PAD_DIGITAL &&
+          kinds[1] == RR4_PAD_DUALSHOCK);
+    CHECK(Rr4DiagParsePadTypes("wheel,negcon", kinds) == 2 && kinds[0] == RR4_PAD_WHEEL &&
+          kinds[1] == RR4_PAD_NEGCON);
+    CHECK(Rr4DiagParsePadTypes("wheel", kinds) == 1 && kinds[0] == RR4_PAD_WHEEL);
+    CHECK(Rr4DiagParsePadTypes("unknownpad", kinds) == 1 && kinds[0] == RR4_PAD_DIGITAL);
     CHECK(Rr4DiagParsePadTypes(NULL, kinds) == 0);
 }
 

@@ -18,6 +18,7 @@
 #include "settings_model.h"
 #include "settings_raster.h"
 #include "settings_replays.h"
+#include "wheel_ffb.h"
 
 /* SDL's precompiled sprite shaders (SPIR-V, MSL, DXIL), as Parasite Eve. */
 #include "tri_texture.vert.dxil.h"
@@ -734,6 +735,44 @@ static void ApplyChanges(void) {
     }
 }
 
+/* ---- the wheel's host services (wheel_ffb.h) ---- */
+
+/* The force feedback devices to list, and the axis names of the device's
+ * current mapping. */
+static void WheelFillDevices(SettingsModel *m) {
+    m->wheel_device_count =
+        Rr4WheelFfbDevices(m->wheel_devices, m->wheel_device_ids, SETTINGS_WHEEL_DEVICES_MAX);
+}
+
+static void WheelFillAxisNames(SettingsModel *m) {
+    for (int i = 0; i < RR4_WHEEL_AXES; i++)
+        snprintf(m->wheel_axis_names[i], sizeof(m->wheel_axis_names[0]), "%s",
+                 m->prefs.wheel_axis[i] >= 0 ? Rr4WheelFfbAxisName(m->prefs.wheel_axis[i])
+                                             : "Unbound");
+}
+
+/* The panel drives no fields: ask the wheel module what the device did
+ * since the capture began (a key or a gamepad button arrives as an SDL
+ * event instead). */
+static int s_wheel_capturing;
+
+static void WheelCapturePoll(SettingsModel *m) {
+    if (m->capturing && !s_wheel_capturing)
+        Rr4WheelFfbCaptureStart();
+    s_wheel_capturing = m->capturing;
+    if (!m->capturing)
+        return;
+    if (m->capture_axis >= 0) {
+        int axis;
+        if (Rr4WheelFfbCaptureAxis(&axis))
+            SettingsModelCaptureWheelAxis(m, axis);
+    } else if (m->device == SETTINGS_DEVICE_WHEEL) {
+        int button;
+        if (Rr4WheelFfbCaptureButton(&button))
+            SettingsModelCaptureWheelButton(m, button);
+    }
+}
+
 static void RunPanel(void) {
     SDL_Window *game = Psyz_GetWindow_SDL3();
     int use_gpu = game && s_device;
@@ -762,6 +801,12 @@ static void RunPanel(void) {
     MarkUnavailable(&s_model);
     s_model.check_disc = CheckDisc;
     SettingsReplaysFill(&s_model);
+    /* The wheel rests while the panel is open (no field is driven then);
+     * its list and mapping names are the host's. */
+    Rr4WheelFfbPause(1);
+    s_wheel_capturing = 0;
+    WheelFillDevices(&s_model);
+    WheelFillAxisNames(&s_model);
     s_stick_x = s_stick_y = 0;
     if (s_script_len)
         fprintf(stderr, "settings: open at present %ld vsync %d\n", s_presents, Psyz_VideoVSync(-1));
@@ -770,6 +815,11 @@ static void RunPanel(void) {
         char brief[48], status[192];
         Rr4LinkStatus(brief, sizeof(brief), status, sizeof(status));
         SettingsModelSetLinkStatus(&s_model, brief, status);
+        Rr4WheelFfbStatus(brief, status);
+        SettingsModelSetWheelStatus(&s_model, brief, status);
+        WheelFillAxisNames(&s_model);
+        WheelCapturePoll(&s_model);
+        Rr4WheelFfbIdlePoll();
         if (s_model.editing != SDL_TextInputActive(typing)) {
             if (s_model.editing)
                 SDL_StartTextInput(typing);
@@ -809,6 +859,9 @@ static void RunPanel(void) {
     if (SDL_TextInputActive(use_gpu ? game : fallback_window))
         SDL_StopTextInput(use_gpu ? game : fallback_window);
     ApplyChanges();
+    /* The wheel may drive again; its forces ramp back in from the next
+     * field. */
+    Rr4WheelFfbPause(0);
     if (s_model.edited && Rr4PrefsPath()[0] && !Rr4PrefsSave(s_prefs)) {
         Rr4Log("ridge-racer-type-4-pc: cannot save preferences to %s\n", Rr4PrefsPath());
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Ridge Racer Type 4",

@@ -59,8 +59,17 @@
  *                      Values go through PsyZ's frame builder with its
  *                      default (DuckStation) responses.
  *   RR4_PAD_TYPE=l     controller types for pad 1[,pad 2]: digital (default),
- *                      dualshock, negcon or jogcon, e.g. "negcon" or
- *                      "digital,dualshock".
+ *                      dualshock, negcon, jogcon or wheel, e.g. "negcon" or
+ *                      "digital,dualshock". Wheel is the neGcon's analog
+ *                      steering and pedals with the port-side force
+ *                      feedback path (wheel_ffb.c).
+ *   RR4_FFB_LOG=file   with a port set to RR4_PAD_TYPE=wheel, one line per
+ *                      changed actuator byte (the race tick): the mode
+ *                      anchor, the byte, the decoded command and level, and
+ *                      the force / damper the pipeline would drive. Runs
+ *                      without a wheel, for tuning the effect vocabulary
+ *                      (directional force at speed, hold when idle, the
+ *                      0x8 / 0xC race start / end pulses).
  *   RR4_WATCH=list     with RR4_TRACE, also print globals by name: a comma
  *                      list of name[:size] (size 1, 2 or 4 bytes, default 4,
  *                      signed), e.g. "TitleSceneStage:2,FadeCountdown:2".
@@ -180,6 +189,7 @@
 #include "rr/field_rate.h"
 #include "rr/track_sample_types.h"
 #include "diagnostics_parse.h"
+#include "wheel_ffb.h"
 
 static void setup_card_steps(const char *list);
 
@@ -357,6 +367,38 @@ static void apply_pokes(long vsync) {
             *(int *)pokes[i].addr = (int)(pokes[i].add ? *(int *)pokes[i].addr + v : v);
             break;
         }
+    }
+}
+
+/* ---- RR4_FFB_LOG ---- */
+
+/* One line per changed actuator byte of a port set to the Wheel type
+ * (wheel_ffb.c): the stream changes at the race tick, the mode anchor
+ * places the line in the game's flow, and the force / damper are what the
+ * pipeline would drive (out, without a device). Works without a wheel. */
+static FILE *ffb_log;
+static unsigned char ffb_last[2];
+
+static void log_ffb(long vsync) {
+    static const char *const kCommands[] = {"stop", "right", "left", "hold"};
+
+    if (!ffb_log)
+        return;
+    for (int port = 0; port < 2; port++) {
+        Rr4WheelFfbState w;
+        int command;
+        if (!Rr4WheelFfbSnapshot(port, &w) || w.actuator == ffb_last[port])
+            continue;
+        ffb_last[port] = w.actuator;
+        command = w.command >= 0 && w.command <= 3 ? w.command : 0;
+        fprintf(ffb_log,
+                "vsync %ld m%u/%d+%ld port %d act 0x%02x %s level %d%s force %.3f damper %.3f out %ld%s\n",
+                vsync, (unsigned)(anchor_mode >> 8), anchor_mode & 0xFF,
+                vsync - anchor_entry, port, w.actuator, kCommands[command], w.level,
+                w.pulse == RR4_WHEEL_CMD_START  ? " start"
+                : w.pulse == RR4_WHEEL_CMD_END ? " end"
+                                               : "",
+                w.force, w.damper, w.out_force, w.exclusive ? " exclusive" : "");
     }
 }
 
@@ -859,12 +901,20 @@ void Rr4DiagnosticsInit(Rr4Prefs *prefs, int interactive) {
     pad_script_len = Rr4DiagParsePadScript(getenv("RR4_PAD_SCRIPT"), pad_script,
                                            (int)(sizeof(pad_script) / sizeof(pad_script[0])), pad_script_ports);
     {
-        int kinds[2];
-        int ports = Rr4DiagParsePadTypes(getenv("RR4_PAD_TYPE"), kinds);
+        int types[2];
+        int ports = Rr4DiagParsePadTypes(getenv("RR4_PAD_TYPE"), types);
         for (int port = 0; port < ports; port++) {
-            prefs->pad_type[port] = Rr4PadTypeFromKind(kinds[port]);
-            Psyz_PadsSetKind(port, 0, Rr4PadTypeKind(prefs->pad_type[port]));
+            prefs->pad_type[port] = types[port];
+            Psyz_PadsSetKind(port, 0, Rr4PadTypeKind(types[port]));
         }
+        if (ports > 0)
+            Rr4WheelFfbApply(prefs); /* the wheel port learns its type */
+    }
+    if (path_env("RR4_FFB_LOG")) {
+        ffb_log = Psyz_FileOpen(path_env("RR4_FFB_LOG"), "w");
+        if (!ffb_log)
+            fprintf(stderr, "RR4_FFB_LOG: cannot write %s\n", path_env("RR4_FFB_LOG"));
+        memset(ffb_last, 0xFF, sizeof(ffb_last));
     }
     if (pad_script_len > 0 || env_long("RR4_AUTODRIVE", 0) != 0)
         Psyz_SetPadsInputCb(pads_input);
@@ -938,6 +988,7 @@ int Rr4DiagnosticsVSync(long vsync, int quitting) {
     update_anchor(vsync);
     apply_pokes(vsync);
     apply_card_steps(vsync);
+    log_ffb(vsync);
     if (trace_every > 0 && vsync % trace_every == 0) {
         fprintf(stderr, "vsync %ld frame %u mode %u/%d sub %u", vsync,
                 FrameCounter, ModeGroup, ModeIndex, SubmodeState);

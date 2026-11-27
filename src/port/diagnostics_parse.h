@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 
+#include "preferences.h" /* Rr4PadType, for RR4_PAD_TYPE */
+
 /* The syntax of the RR4_* test hooks (diagnostics.c), without the game:
  * every list is parsed here and checked by tests/port/diagnostics_test.c.
  * Bad items are reported on stderr ("RR4_POKE: bad item ...") and skipped;
@@ -87,8 +89,9 @@ enum {
 unsigned Rr4DiagParseGraphics(const char *list);
 
 /* RR4_PAD_TYPE: up to two controller names (digital dualshock negcon
- * jogcon) as PsyZ PsyzControllerKind values; an unknown name is reported
- * and counts as digital. Returns the number of ports given. */
-int Rr4DiagParsePadTypes(const char *list, int kinds[2]);
+ * jogcon wheel) as Rr4PadType values (preferences.h; the wheel is the
+ * neGcon's kind with the port-side force path); an unknown name is
+ * reported and counts as digital. Returns the number of ports given. */
+int Rr4DiagParsePadTypes(const char *list, int types[2]);
 
 #endif
